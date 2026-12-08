@@ -8,8 +8,10 @@ Ke Geng · Xinyue Zhang · Katrina Zhu
 
 ![Concept illustration of a vehicle blind spot and wireless sharing between two vehicles](docs/images/v2v-blind-spot-concept.png)
 
-> **Status:** A hardware-free Python simulation is available. Radar, ROS 2, and
-> physical robot integration are planned and have not yet been demonstrated.
+> **Status:** Pedestrian tracking is working with the TI IWR6843ISK radar. The
+> tracker outputs track IDs, position and velocity estimates, and timestamps.
+> The full pipeline from live radar input to physical braking on Robot B has
+> not yet been validated end to end. A standalone Python simulation is available.
 
 ## Contents
 
