@@ -47,17 +47,29 @@ UART instead.
 
 ## Start
 
-Connect the radar computer and Pi to the same reachable Wi-Fi network. Close
-TI Visualizer before opening the serial ports. On the Pi, get its IP with
-`hostname -I`, then run from the project root:
+Connect the radar computer and Pi to the same reachable Wi-Fi network.
+Close TI Visualizer before opening the serial ports.
+
+### Raspberry Pi
+
+Get the Pi's IP address with:
+
+```bash
+hostname -I
+```
+
+From the project root, run:
 
 ```bash
 source /opt/ros/humble/setup.bash
 python3 -m hardware.pi_ros_bridge --udp-port 5005
 ```
 
-Use the ROS 2 distribution actually installed on the Pi. On the Windows radar
-computer, from the `eecs149-v2v-safety` root:
+Use the ROS 2 distribution actually installed on the Pi.
+
+### Windows radar computer
+
+From the `eecs149-v2v-safety` project root:
 
 ```powershell
 python -m pip install pyserial
@@ -65,27 +77,60 @@ python -m serial.tools.list_ports
 python -m hardware.ti_radar_sender --cli-port COM3 --data-port COM4 --pi-ip 192.168.1.42 --heading-deg 141
 ```
 
-Replace both COM ports, the Pi IP, and the heading. **141° is only a
-provisional walking-data estimate** for initial monitoring. The default cfg is
-`C:\ti\prople_tracking_3D\config\ISK_6m_default.cfg`; use `--cfg PATH`
-if needed. Default baud rates are 115200 (CLI) and 921600 (data).
-On a native Ubuntu radar computer, use the same module with the detected
-`/dev/tty*` ports and an explicit cfg path, for example:
+Replace the COM ports, Pi IP address, and radar heading with the actual
+values measured at the experiment site.
+
+### Ubuntu radar computer
+
+From the project root:
 
 ```bash
 python3 -m pip install pyserial
 python3 -m serial.tools.list_ports
-python3 -m hardware.ti_radar_sender --cli-port /dev/ttyACM0 --data-port /dev/ttyACM1 --cfg /path/to/ISK_6m_default.cfg --pi-ip 192.168.1.42 --heading-deg 141
+python3 -m hardware.ti_radar_sender --cli-port /dev/ttyACM0 --data-port /dev/ttyACM1 --pi-ip 192.168.1.42 --heading-deg 141
 ```
 
-Replace the example device names after checking which port is CLI and which
-is data. WSL can run the unit tests without radar access.
-`--print-every 10` reduces terminal output. Ctrl+C stops the sender.
-On the Pi, `ros2 topic echo /pedestrian/tracks` shows forwarded JSON.
-The provisional 15-point threshold can be changed with
-`--confirm-points`; `--gate-m`, `--coast-duration`,
-`--exit-buffer-m`, `--exit-duration`, and `--max-frame-gap`
-adjust the other filtering thresholds.
+Replace the example device names after identifying the CLI and data ports.
+
+### Radar configuration
+
+The default radar configuration file is included in the repository:
+
+`hardware/config/ISK_6m_default.cfg`
+
+The sender automatically resolves the configuration path relative to
+`ti_radar_sender.py`, so no machine-specific absolute path is required.
+The same default configuration works on both Windows and Ubuntu.
+
+To use a different configuration file, specify `--cfg PATH`.
+
+Default baud rates:
+
+- CLI port: 115200
+- Data port: 921600
+
+**141° is only a provisional walking-data estimate**, not a calibrated
+installation angle. Measure the actual radar heading before the experiment.
+
+### Monitoring and filtering options
+
+- `--print-every 10`: reduce terminal output.
+- `--confirm-points`: adjust the point support threshold (default: 15).
+- `--gate-m`: adjust the spatial consistency threshold (default: 0.40 m).
+- `--coast-duration`: adjust the track loss threshold (default: 1.0 s).
+- `--exit-buffer-m`: adjust the ROI exit buffer (default: 0.15 m).
+- `--exit-duration`: adjust the exit confirmation time (default: 0.30 s).
+- `--max-frame-gap`: adjust the maximum valid frame interval (default: 0.25 s).
+
+Press Ctrl+C to stop the sender.
+
+On the Pi, monitor the forwarded JSON messages with:
+
+```bash
+ros2 topic echo /pedestrian/tracks
+```
+
+WSL can also be used to run the unit tests without physical radar access.
 
 ## UDP contract, version 2
 
