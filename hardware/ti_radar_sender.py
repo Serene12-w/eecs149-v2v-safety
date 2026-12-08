@@ -18,8 +18,7 @@ TLV = struct.Struct("<II")
 TARGET = struct.Struct("<I27f")
 POINT_UNITS = struct.Struct("<5f")
 COMPRESSED_POINT = struct.Struct("<bbhHH")
-DEFAULT_CFG = Path(r"C:\ti\prople_tracking_3D\config\ISK_6m_default.cfg")
-
+DEFAULT_CFG = Path(__file__).resolve().parent / "config" / "ISK_6m_default.cfg"
 
 def read_exact(port, size):
     result = bytearray()
