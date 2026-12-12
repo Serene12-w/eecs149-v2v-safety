@@ -20,6 +20,7 @@ Ke Geng · Xinyue Zhang · Katrina Zhu
 - [Proposed hardware](#proposed-hardware)
 - [Demo scenario](#demo-scenario)
 - [Run the software prototype](#run-the-software-prototype)
+- [Real hardware](#real-hardware)
 - [Risks and validation](#risks-and-validation)
 - [Schedule](#schedule)
 - [Team](#team)
@@ -40,9 +41,9 @@ wireless sharing. It is not a photograph of the completed hardware demo.
 | --- | --- |
 | **Sense** | Radar A captures timestamped point clouds or target observations. |
 | **Estimate** | Track pedestrians and estimate track ID, position, and velocity. Pose estimation and human activity recognition (HAR) may provide activity cues such as standing or walking. |
-| **Share** | Send pedestrian state from Vehicle A to Robot B over Wi-Fi using ROS 2 messages. |
-| **Predict** | Transform coordinates and check predicted pedestrian motion against the robot's path. |
-| **Respond** | An FSM selects `NORMAL`, `SLOW`, or `STOP` and sends a ROS 2 `/cmd_vel` command. Wheel odometry provides motion feedback. |
+| **Share** | Vehicle A sends UDP JSON over Wi-Fi; Vehicle B bridges it to ROS 2. |
+| **Predict** | The simulation supports trajectory prediction; the real robot currently retains the original region/activity decision rules. |
+| **Respond** | An FSM selects `NORMAL`, `SLOW`, or `STOP` and publishes to `/commands/velocity` (configurable). Wheel odometry provides world x/y/yaw and velocity feedback. |
 
 ## Proposed hardware
 
@@ -76,6 +77,23 @@ The prototype exercises message transport, coordinate transforms, motion
 prediction, collision-risk evaluation, and the `NORMAL` / `SLOW` / `STOP`
 controller using simulated tracks. It does not currently connect to TI radar,
 ROS 2, or a physical robot.
+
+## Real hardware
+
+- [`vehicle_a/`](vehicle_a/README.md): fixed radar station, filtering, world-frame
+  tracks via UDP 5005, and Vehicle B status monitoring via UDP 5006.
+- [`vehicle_b/`](vehicle_b/README.md): UDP/ROS bridge, world-pose feedback,
+  original region/activity speed rules, explicit state labels and matching status return.
+- [`docs/real_hardware_protocol.md`](docs/real_hardware_protocol.md): message
+  fields, units, state transitions, reset and staleness semantics.
+- [`docs/real_hardware_review.md`](docs/real_hardware_review.md): bugs found and
+  verification limits. These changes have offline tests; physical response
+  and stopping thresholds still need measurement.
+
+The first odometry sample anchors B's world telemetry origin and initial heading.
+Stopping still uses raw odom x, preserving the original controller. Place B at
+its marked start and align/reset driver odom as before. Lateral position and
+yaw are estimated from odometry; automatic steering correction is not enabled.
 
 ## Risks and validation
 

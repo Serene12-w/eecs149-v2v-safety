@@ -1,114 +1,81 @@
-#!/usr/bin/env python3
+"""Forward the controller's actual decision; never infer a second safety state."""
+
 import json
 import math
 import socket
 import time
+from uuid import uuid4
 
 import rclpy
 from rclpy.node import Node
-from nav_msgs.msg import Odometry
-from geometry_msgs.msg import Twist
+from std_msgs.msg import String
 
 
 class PiStatusSender(Node):
-    def __init__(self, target_ip="172.20.10.4", target_port=5006, target_dist=2.50):
+    def __init__(self):
         super().__init__("pi_status_sender")
+        target_ip = self.declare_parameter("target_ip", "172.20.10.4").value
+        target_port = self.declare_parameter("target_port", 5006).value
+        local_ip = self.declare_parameter("local_ip", "0.0.0.0").value
+        self.timeout = self.declare_parameter("controller_timeout", .5).value
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("controller_timeout must be finite and positive")
         self.target_addr = (target_ip, target_port)
-        self.target_dist = target_dist
-
-        # 绑定树莓派 hotspot 网卡，确保走热点发给朋友
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("172.20.10.2", 0))
+        self.sock.bind((local_ip, 0))
+        self.sock.setblocking(False)
+        self.latest = self.received = None
+        self.seq, self.session_id = 0, uuid4().hex[:12]
+        self.create_subscription(String, "/vehicle_b/status", self.status_callback, 1)
+        self.create_timer(.1, self.timer_cb)
+        self.get_logger().info(f"Controller status UDP -> {target_ip}:{target_port} (10 Hz)")
 
-        self.start_x = None
-        self.start_y = None
-        self.curr_x = 0.0
-        self.curr_y = 0.0
-        self.yaw_deg = 0.0
-        self.actual_vx = 0.0
-        self.cmd_vx = 0.0
-        self.seq = 0
-
-        self.create_subscription(Odometry, "/odom", self.odom_cb, 10)
-        self.create_subscription(Twist, "/cmd_vel", self.cmd_cb, 10)
-        # 10 Hz 定时回传
-        self.create_timer(0.1, self.timer_cb)
-
-        self.get_logger().info(
-            f"状态回传节点已启动 -> 目标 {target_ip}:{target_port} (10Hz)"
-        )
-
-    def odom_cb(self, msg: Odometry):
-        x = msg.pose.pose.position.x
-        y = msg.pose.pose.position.y
-        if self.start_x is None:
-            self.start_x = x
-            self.start_y = y
-        self.curr_x = x
-        self.curr_y = y
-        self.actual_vx = msg.twist.twist.linear.x
-
-        # 四元数转偏航角 (度)
-        q = msg.pose.pose.orientation
-        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-        self.yaw_deg = math.degrees(math.atan2(siny_cosp, cosy_cosp))
-
-    def cmd_cb(self, msg: Twist):
-        self.cmd_vx = msg.linear.x
+    def status_callback(self, msg):
+        try:
+            data = json.loads(msg.data)
+            if (not isinstance(data, dict) or
+                    data.get("source") != "kobuki_pi" or data.get("frame_id") != "world_b_start" or
+                    not isinstance(data.get("state"), str) or
+                    type(data.get("seq")) is not int or data["seq"] < 0 or
+                    not isinstance(data.get("session_id"), str) or not data["session_id"] or
+                    data.get("state") not in {"NORMAL", "SLOW", "STOP"}):
+                raise ValueError("Invalid controller status")
+            numbers = (data["distance_m"], data["remaining_m"], data["pose"]["x"],
+                       data["pose"]["y"], data["velocity"]["actual_vx"], data["velocity"]["cmd_vx"])
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in numbers):
+                raise ValueError("Invalid controller measurements")
+            json.dumps(data, allow_nan=False)
+            if (self.latest is not None and data["session_id"] == self.latest["session_id"] and
+                    data["seq"] <= self.latest["seq"]):
+                raise ValueError("Old controller status")
+            self.latest, self.received = data, time.monotonic()
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            self.get_logger().warning(str(exc), throttle_duration_sec=1.0)
 
     def timer_cb(self):
-        if self.start_x is None:
-            distance_m = 0.0
-            rel_x = 0.0
-            rel_y = 0.0
-            state = "WAITING_ODOM"
-        else:
-            rel_x = self.curr_x - self.start_x
-            rel_y = self.curr_y - self.start_y
-            distance_m = math.hypot(rel_x, rel_y)
-
-            if distance_m >= self.target_dist:
-                state = "FINISHED"
-            elif self.cmd_vx > 0.01:
-                state = "CRUISING"
-            else:
-                state = "STOPPED_OR_YIELDING"
-
+        if self.latest is None:
+            return
+        age = time.monotonic()-self.received
         self.seq += 1
-        payload = {
-            "version": 1,
-            "source": "kobuki_pi",
-            "seq": self.seq,
-            "ts": round(time.time(), 3),
-            "state": state,
-            "distance_m": round(distance_m, 3),
-            "remaining_m": round(max(0.0, self.target_dist - distance_m), 3),
-            "pose": {
-                "x": round(rel_x, 3),
-                "y": round(rel_y, 3),
-                "yaw_deg": round(self.yaw_deg, 1),
-            },
-            "velocity": {
-                "cmd_vx": round(self.cmd_vx, 3),
-                "actual_vx": round(self.actual_vx, 3),
-            },
-        }
-
+        payload = {**self.latest, "controller_seq": self.latest["seq"],
+                   "controller_session_id": self.latest["session_id"],
+                   "seq": self.seq, "session_id": self.session_id,
+                   "controller_age_ms": round(age*1000), "controller_stale": age > self.timeout}
         try:
-            self.sock.sendto(json.dumps(payload).encode("utf-8"), self.target_addr)
-        except OSError as e:
-            self.get_logger().warning(f"UDP 发送失败: {e}")
+            self.sock.sendto(json.dumps(payload, allow_nan=False, separators=(",", ":")).encode(), self.target_addr)
+        except OSError as exc:
+            self.get_logger().warning(f"Status UDP failed: {exc}", throttle_duration_sec=1.0)
 
 
-def main():
-    rclpy.init()
-    node = PiStatusSender(target_ip="172.20.10.4", target_port=5006, target_dist=2.50)
+def main(args=None):
+    rclpy.init(args=args)
+    node = PiStatusSender()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
+        node.sock.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
