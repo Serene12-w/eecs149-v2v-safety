@@ -91,6 +91,22 @@ Check these examples against your installation. Save to connect and reuse
 **Settings** to edit or reconnect. Saving restarts the sender and reconfigures
 the radar. Command-line values override saved fields for that run.
 
+- Select **Send to B** in the state machine panel to stream current radar
+  tracks. **Pause UDP** keeps the local display and B telemetry running.
+  The dashboard starts paused, including after saving Settings. Leave sending
+  enabled across B restarts if its IP stays the same. The button indicates
+  local sending, not delivery. Terminal-only mode (`--no-gui`) sends automatically.
+- **MARS Off** beside **Refresh Radar** enables the experimental skeleton
+  overlay. It starts off. The model loads in the background on the first
+  associated cloud. Select **MARS On** to hide the skeleton and stop new
+  inference. The loaded model stays in memory until radar restart.
+- **Refresh Radar** clears the current tracks and pose history, resets the
+  3D view and reopens the configured serial ports. The dashboard retries
+  after a disconnect or sustained frame timeout, waiting two seconds between
+  attempts. If Windows assigns different ports, update **Settings**.
+  After refresh or reconnection, select **Send to B** to resume streaming.
+  B telemetry stays open. By default, absent confirmed IDs expire after
+  five seconds and disappear from both the log and UDP snapshots.
 - Select **Day** or **Night** to switch colors without reconnecting. The
   dashboard remembers the last choice and defaults to Night on first launch.
 - The map draws the start, radar direction, B's odometry and filtered tracks.

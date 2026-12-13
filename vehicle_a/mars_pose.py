@@ -72,6 +72,20 @@ class MarsFeatureAdapter:
         return padded.reshape(8, 8, 5)
 
 
+def pose_matches_association(pose, frame_num, track_indexes, track_id=0,
+                             min_points=10, max_frame_lag=2):
+    """Only display a pose backed by enough points from a recent associated frame."""
+    if pose is None or frame_num is None or track_indexes is None:
+        return False
+    try:
+        lag = (int(frame_num) - int(pose["frame_num"])) & 0xFFFFFFFF
+        indexes = np.asarray(track_indexes).reshape(-1)
+        support = int(np.count_nonzero(indexes.astype(np.int64) == int(track_id)))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return 0 <= lag <= max_frame_lag and support >= min_points
+
+
 def prediction_to_joints(prediction):
     prediction = np.asarray(prediction, dtype=np.float32).reshape(-1)
     if prediction.size != 57:
@@ -107,6 +121,7 @@ class MarsPoseProcessor:
     def process(self, frame_num, point_cloud, track_indexes, track_id=0):
         feature = self.adapter.convert(point_cloud, track_indexes, track_id)
         if feature is None:
+            self.history.clear()
             return {"frame_num": frame_num, "valid": False,
                     "reason": "insufficient associated points", "joints": None,
                     "inference_ms": None, "completed_at": time.monotonic()}
@@ -124,11 +139,11 @@ class MarsPoseProcessor:
 class MarsPoseWorker:
     """Background latest-frame worker; old queued frames are dropped."""
 
-    def __init__(self, model_path, smooth_window=5):
-        from tensorflow.keras.models import load_model
-
-        model = load_model(str(Path(model_path)), compile=False)
-        self.processor = MarsPoseProcessor(model, smooth_window=smooth_window)
+    def __init__(self, model_path, smooth_window=5, session=lambda: True):
+        self.model_path = model_path
+        self.smooth_window = smooth_window
+        self.session = session
+        self.status = "Waiting for points"
         self.queue = Queue(maxsize=1)
         self.lock = threading.Lock()
         self.result = None
@@ -142,20 +157,20 @@ class MarsPoseWorker:
     def __exit__(self, *_):
         self.close()
 
-    def submit(self, frame_num, point_cloud, track_indexes, track_id=0):
+    def submit(self, frame_num, point_cloud, track_indexes, track_id=0, token=True):
         item = (frame_num, point_cloud, track_indexes, track_id)
         try:
-            self.queue.put_nowait(item)
+            self.queue.put_nowait((token, item))
         except Full:
             try:
                 self.queue.get_nowait()
             except Empty:
                 pass
-            self.queue.put_nowait(item)
+            self.queue.put_nowait((token, item))
 
-    def latest(self):
+    def latest(self, token=True):
         with self.lock:
-            if self.result is None:
+            if self.result is None or self.result["session"] is not token:
                 return None
             result = dict(self.result)
             if result.get("joints") is not None:
@@ -167,16 +182,38 @@ class MarsPoseWorker:
         self.thread.join(timeout=2.0)
 
     def _run(self):
+        processor = None
+        previous = None
         while not self.stop.is_set():
             try:
-                item = self.queue.get(timeout=0.1)
+                token, item = self.queue.get(timeout=0.1)
             except Empty:
                 continue
+            if token is not self.session():
+                continue
+            if processor is None:
+                if previous is token:
+                    continue
+                self.status = "MARS loading"
+                try:
+                    from tensorflow.keras.models import load_model
+                    model = load_model(str(Path(self.model_path)), compile=False)
+                    processor = MarsPoseProcessor(model, smooth_window=self.smooth_window)
+                    self.status = None
+                except Exception as exc:
+                    previous = token
+                    self.status = "MARS unavailable"
+                    print(f"MARS overlay disabled: {exc}", flush=True)
+                continue  # The input queued before model loading is stale.
+            if token is not previous:
+                processor.history.clear()
+                previous = token
             try:
-                result = self.processor.process(*item)
+                result = processor.process(*item)
             except Exception as exc:  # Visualization failure cannot stop radar.
                 result = {"frame_num": item[0], "valid": False,
                           "reason": f"inference error: {exc}", "joints": None,
                           "inference_ms": None, "completed_at": time.monotonic()}
             with self.lock:
+                result["session"] = token
                 self.result = result

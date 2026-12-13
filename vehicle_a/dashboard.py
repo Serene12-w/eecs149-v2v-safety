@@ -118,25 +118,16 @@ def run_dashboard(args, receiver, sender):
         with car:
             window = Dashboard(Namespace(**{**vars(args), **cfg}), car, colors)
             window.day.toggled.connect(lambda day: prefs.setValue("day", day))
-            stop = threading.Event()
-
-            def acquire():
-                try:
-                    sender(window.args, car, stop, window.frames.append)
-                except Exception as exc:
-                    window.errors.append(str(exc))
-                    print(f"Radar stopped: {exc}", flush=True)
-
-            thread = threading.Thread(target=acquire)
-            thread.start()
+            window.start_radar(sender)
             previous = signal.signal(signal.SIGINT, lambda *_: window.close())
             try:
                 window.show()
                 app.exec()
             finally:
                 signal.signal(signal.SIGINT, previous)
-                stop.set()
-                thread.join()
+                window.timer.stop()
+                window.stop_radar.set()
+                window.worker.join()
         colors = window.colors
         values = window.next_config
         window.deleteLater()
@@ -232,7 +223,8 @@ class Dashboard(QWidget):
         super().__init__()
         self.args, self.car = args, car
         self.colors = colors
-        self.frames, self.errors = deque(maxlen=1), deque(maxlen=1)
+        self.frames = deque(maxlen=1)
+        self.radar_error = None
         self.next_config = None
         self.drag = None
         self.reset_view()
@@ -248,9 +240,88 @@ class Dashboard(QWidget):
         self.day.toggled.connect(self.switch_theme)
         self.settings = QPushButton("Settings", self)
         self.settings.clicked.connect(self.change_settings)
+        self.send_enabled = threading.Event()
+        self.send_button = QPushButton("Send to B", self)
+        self.send_button.setCheckable(True)
+        self.send_button.setToolTip(f"Stream live radar tracks to {args.pi_ip}:{args.udp_port}")
+        self.send_button.toggled.connect(self.toggle_sending)
+        self.send_button.setEnabled(False)
+        self.refresh = QPushButton("Refresh Radar", self)
+        self.refresh.setToolTip("Pause UDP, clear tracks and reconnect the radar")
+        self.refresh.clicked.connect(self.refresh_radar)
+        self.mars_session = None
+        self.mars_button = QPushButton("MARS Off", self)
+        self.mars_button.setCheckable(True)
+        self.mars_button.setEnabled(not args.no_mars)
+        self.mars_button.setToolTip("Disabled by --no-mars" if args.no_mars else
+                                    "Toggle skeleton inference and overlay")
+        self.mars_button.toggled.connect(self.toggle_mars)
+        self.worker = None
+        self.stop_radar = threading.Event()
+        self.retry_at = None
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.update)
+        self.timer.timeout.connect(self.tick)
         self.timer.start(66)
+
+    def start_radar(self, sender):
+        self.sender = sender
+        self.stop_radar.clear()
+        self.retry_at = None
+        self.frames.clear()
+
+        def publish(sample):
+            if not self.stop_radar.is_set():
+                self.radar_error = None
+                self.frames.append(sample)
+
+        def acquire():
+            try:
+                sender(self.args, self.car, self.stop_radar, publish, self.send_enabled,
+                       mars_session=lambda: self.mars_session)
+            except Exception as exc:
+                if not self.stop_radar.is_set():
+                    self.radar_error = str(exc) or type(exc).__name__
+                    print(f"Radar stopped: {exc}", flush=True)
+
+        self.worker = threading.Thread(target=acquire)
+        self.worker.start()
+
+    def refresh_radar(self):
+        self.send_button.setChecked(False)
+        self.send_button.setEnabled(False)
+        self.stop_radar.set()
+        self.retry_at = 0
+        self.frames.clear()
+        self.radar_error = None
+        self.reset_view()
+
+    def tick(self):
+        now = time.monotonic()
+        if self.worker and not self.worker.is_alive():
+            self.send_button.setChecked(False)
+            self.send_button.setEnabled(False)
+            self.frames.clear()
+            if self.retry_at is None:
+                self.retry_at = now + 2
+                self.reset_view()
+            if now >= self.retry_at:
+                self.start_radar(self.sender)
+        elif self.frames and not self.stop_radar.is_set() and not self.radar_error:
+            self.send_button.setEnabled(True)
+        self.update()
+
+    def toggle_mars(self, enabled):
+        # A new token prevents old predictions from reappearing after a quick toggle.
+        self.mars_session = object() if enabled else None
+        self.mars_button.setText("MARS On" if enabled else "MARS Off")
+        self.update()
+
+    def toggle_sending(self, enabled):
+        if enabled:
+            self.send_enabled.set()
+        else:
+            self.send_enabled.clear()
+        self.send_button.setText("Pause UDP" if enabled else "Send to B")
 
     def switch_theme(self, day):
         self.backdrop = None
@@ -271,6 +342,11 @@ class Dashboard(QWidget):
         self.day.setGeometry(self.width()-271, y, 59, 38)
         self.night.setGeometry(self.width()-209, y, 68, 38)
         self.settings.setGeometry(self.width()-130, y, 106, 38)
+        self.send_button.setGeometry(self.width()-round(46*self.scale)-116,
+                                     round(108*self.scale)-18, 116, 36)
+        self.refresh.setGeometry(self.width()-round(46*self.scale)-140,
+                                 round(356*self.scale)-18, 140, 36)
+        self.mars_button.setGeometry(self.refresh.x()-116, self.refresh.y(), 106, 36)
 
     def paintEvent(self, event):
         c = self.colors
@@ -287,10 +363,10 @@ class Dashboard(QWidget):
         p.scale(self.scale, self.scale)
         msg, freshness, age, _ = self.car.snapshot()
         sample = self.frames[-1] if self.frames else None
-        error = self.errors[-1] if self.errors else None
+        error = self.radar_error
         stale = sample and time.monotonic()-sample[0] > self.args.max_frame_gap
         radar = None if stale or error else sample
-        status = "Disconnected" if error else "Timed out" if stale else "Live" if radar else "Waiting"
+        status = "Retrying" if error else "Timed out" if stale else "Live" if radar else "Waiting"
         if radar and radar[4].get("udp_failed"):
             status = "UDP error"
         for i in range(3):
@@ -414,7 +490,7 @@ class Dashboard(QWidget):
         c = self.colors
         live = msg if freshness == "LIVE" else None
         if age is not None:
-            label(p, right-165, 114, f"Updated {age:.2f} s ago", c.muted, 13)
+            label(p, right-116/self.scale-65, 114, f"{age:.2f} s ago", c.muted, 13, center=True)
         step = (right-left)/3
         mid = (right+left)/2
         for x in (mid-step/2, mid+step/2):
@@ -482,11 +558,13 @@ class Dashboard(QWidget):
         c = self.colors
         rect = self.viewport
         x, y = rect.left(), rect.top()
-        label(p, rect.right()-311, 362, "Drag to rotate  ·  Scroll to zoom  ·  Double-click to reset", c.muted, 12)
+        if rect.width()-256/self.scale > 360:
+            label(p, x+154, 362, "Drag to rotate  ·  Scroll to zoom", c.muted, 12)
         points, targets, height, mars_pose = None, [], 0, None
         if radar:
             _, fn, points, targets, processed, height = radar
-            mars_pose = processed.get("mars_pose")
+            if self.mars_session and processed.get("mars_session") is self.mars_session:
+                mars_pose = processed.get("mars_pose")
             if (mars_pose and
                     time.monotonic()-mars_pose.get("completed_at", 0) > 0.5):
                 mars_pose = None
@@ -551,11 +629,13 @@ class Dashboard(QWidget):
             p.setFont(self.font())
             p.setPen(QColor(c.amber))
             p.drawText(rect.adjusted(24, 10, -24, -10), Qt.AlignCenter | Qt.TextWordWrap,
-                       f"Check the serial ports, then reconnect via Settings.\n{error}")
+                       f"Retrying radar connection. Check COM ports in Settings.\n{error}")
         p.restore()
         label(p, x, rect.bottom()+31, "●  Returns", c.teal, 13)
         label(p, x+102, rect.bottom()+31, "◎  TI targets", c.amber, 13)
-        if mars_pose:
+        if self.mars_session and radar and processed.get("mars_status"):
+            label(p, x+217, rect.bottom()+31, processed["mars_status"], c.amber, 13)
+        elif mars_pose:
             timing = mars_pose.get("inference_ms")
             mars_text = (f"●  MARS {timing:.0f} ms" if mars_pose.get("valid") and
                          timing is not None else "●  MARS invalid")
