@@ -16,6 +16,16 @@ class FakeModel:
         return self.output[None, :]
 
 
+class TrackAwareFakeModel:
+    def predict(self, features, verbose=0):
+        self.last_shape = features.shape
+        outputs = np.zeros((len(features), 57), dtype=np.float32)
+        # Every joint gets the first associated point's X coordinate.  This
+        # makes it easy to detect accidental smoothing across two track IDs.
+        outputs[:, :19] = features[:, 0, 0, 0, None]
+        return outputs
+
+
 class MarsPoseTests(unittest.TestCase):
     def test_adapter_keeps_xyz_doppler_and_normalizes_snr(self):
         points = [(i/100, 1.0, 0.0, 0.25, 40.0) for i in range(12)]
@@ -49,7 +59,19 @@ class MarsPoseTests(unittest.TestCase):
         result = processor.process(7, [(0, 1, 0, 0, 20)]*10, [0]*10)
         self.assertEqual(model.last_shape, (1, 8, 8, 5))
         self.assertEqual(result["frame_num"], 7)
+        self.assertEqual(result["track_id"], 0)
         self.assertEqual(result["joints"].shape, (19, 3))
+
+    def test_two_tracks_use_one_batch_and_independent_smoothing(self):
+        model = TrackAwareFakeModel()
+        processor = MarsPoseProcessor(model, smooth_window=5)
+        points = ([(0.1, 1, 0, 0, 20)]*10 +
+                  [(0.8, 1, 0, 0, 20)]*10)
+        results = processor.process_many(8, points, [0]*10+[2]*10, [0, 2])
+        self.assertEqual(model.last_shape, (2, 8, 8, 5))
+        self.assertEqual([result["track_id"] for result in results], [0, 2])
+        self.assertAlmostEqual(float(results[0]["joints"][0, 0]), 0.1)
+        self.assertAlmostEqual(float(results[1]["joints"][0, 0]), 0.8)
 
 
 if __name__ == "__main__":

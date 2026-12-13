@@ -1,7 +1,8 @@
 """Optional experimental MARS pose inference for Vehicle A visualization.
 
-The worker keeps only the newest associated point cloud.  Pose inference must
-never delay the radar/UDP safety path, and its output is not sent to Vehicle B.
+The worker keeps only the newest associated point cloud and batches up to two
+tracked people into one model call.  Pose inference must never delay the
+radar/UDP safety path, and its output is not sent to Vehicle B.
 """
 
 from __future__ import annotations
@@ -102,23 +103,76 @@ class MarsPoseProcessor:
             raise ValueError("smooth_window must be positive")
         self.model = model
         self.adapter = adapter or MarsFeatureAdapter()
-        self.history = deque(maxlen=int(smooth_window))
+        self.smooth_window = int(smooth_window)
+        # Each TI track needs an independent temporal filter.  Sharing one
+        # history would blend two people's joints whenever both are visible.
+        self.histories = {}
+
+    @staticmethod
+    def _invalid(frame_num, track_id, reason):
+        return {"frame_num": frame_num, "track_id": int(track_id),
+                "valid": False, "reason": reason, "joints": None,
+                "inference_ms": None, "completed_at": time.monotonic()}
+
+    def process_many(self, frame_num, point_cloud, track_indexes, track_ids):
+        """Run one batched prediction for the requested TI track IDs."""
+
+        track_ids = list(dict.fromkeys(int(track_id) for track_id in track_ids))
+        active = set(track_ids)
+        self.histories = {track_id: history
+                          for track_id, history in self.histories.items()
+                          if track_id in active}
+
+        results = {}
+        features = []
+        feature_ids = []
+        for track_id in track_ids:
+            feature = self.adapter.convert(point_cloud, track_indexes, track_id)
+            if feature is None:
+                results[track_id] = self._invalid(
+                    frame_num, track_id, "insufficient associated points")
+            else:
+                features.append(feature)
+                feature_ids.append(track_id)
+
+        if features:
+            started = time.perf_counter()
+            predictions = np.asarray(
+                self.model.predict(np.stack(features), verbose=0),
+                dtype=np.float32,
+            )
+            inference_ms = (time.perf_counter() - started) * 1000.0
+            if predictions.shape != (len(feature_ids), 57):
+                raise ValueError(
+                    f"Expected MARS batch shape {(len(feature_ids), 57)}, "
+                    f"got {predictions.shape}"
+                )
+
+            completed_at = time.monotonic()
+            for track_id, prediction in zip(feature_ids, predictions):
+                history = self.histories.setdefault(
+                    track_id, deque(maxlen=self.smooth_window))
+                history.append(prediction)
+                joints = prediction_to_joints(
+                    np.median(np.stack(history), axis=0))
+                valid, reason = validate_pose(joints)
+                results[track_id] = {
+                    "frame_num": frame_num,
+                    "track_id": track_id,
+                    "valid": valid,
+                    "reason": reason,
+                    "joints": joints,
+                    # This is the latency of the shared batch, not a sum of
+                    # two independent model calls.
+                    "inference_ms": inference_ms,
+                    "completed_at": completed_at,
+                }
+
+        return [results[track_id] for track_id in track_ids]
 
     def process(self, frame_num, point_cloud, track_indexes, track_id=0):
-        feature = self.adapter.convert(point_cloud, track_indexes, track_id)
-        if feature is None:
-            return {"frame_num": frame_num, "valid": False,
-                    "reason": "insufficient associated points", "joints": None,
-                    "inference_ms": None, "completed_at": time.monotonic()}
-        started = time.perf_counter()
-        prediction = self.model.predict(feature[None, ...], verbose=0)[0]
-        inference_ms = (time.perf_counter() - started) * 1000.0
-        self.history.append(np.asarray(prediction, dtype=np.float32))
-        joints = prediction_to_joints(np.median(np.stack(self.history), axis=0))
-        valid, reason = validate_pose(joints)
-        return {"frame_num": frame_num, "valid": valid, "reason": reason,
-                "joints": joints, "inference_ms": inference_ms,
-                "completed_at": time.monotonic()}
+        return self.process_many(
+            frame_num, point_cloud, track_indexes, [track_id])[0]
 
 
 class MarsPoseWorker:
@@ -131,7 +185,8 @@ class MarsPoseWorker:
         self.processor = MarsPoseProcessor(model, smooth_window=smooth_window)
         self.queue = Queue(maxsize=1)
         self.lock = threading.Lock()
-        self.result = None
+        self.results = []
+        self.active_ids = ()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, name="mars-pose", daemon=True)
         self.thread.start()
@@ -142,8 +197,15 @@ class MarsPoseWorker:
     def __exit__(self, *_):
         self.close()
 
-    def submit(self, frame_num, point_cloud, track_indexes, track_id=0):
-        item = (frame_num, point_cloud, track_indexes, track_id)
+    def submit(self, frame_num, point_cloud, track_indexes, track_ids=(0,)):
+        if isinstance(track_ids, (int, np.integer)):
+            track_ids = (int(track_ids),)
+        track_ids = tuple(dict.fromkeys(int(track_id) for track_id in track_ids))
+        with self.lock:
+            self.active_ids = track_ids
+            if not track_ids:
+                self.results = []
+        item = (frame_num, point_cloud, track_indexes, track_ids)
         try:
             self.queue.put_nowait(item)
         except Full:
@@ -155,12 +217,13 @@ class MarsPoseWorker:
 
     def latest(self):
         with self.lock:
-            if self.result is None:
-                return None
-            result = dict(self.result)
-            if result.get("joints") is not None:
-                result["joints"] = self.result["joints"].copy()
-            return result
+            copied = []
+            for source in self.results:
+                result = dict(source)
+                if result.get("joints") is not None:
+                    result["joints"] = source["joints"].copy()
+                copied.append(result)
+            return copied
 
     def close(self):
         self.stop.set()
@@ -173,10 +236,18 @@ class MarsPoseWorker:
             except Empty:
                 continue
             try:
-                result = self.processor.process(*item)
+                frame_num, cloud, indexes, track_ids = item
+                results = self.processor.process_many(
+                    frame_num, cloud, indexes, track_ids)
             except Exception as exc:  # Visualization failure cannot stop radar.
-                result = {"frame_num": item[0], "valid": False,
-                          "reason": f"inference error: {exc}", "joints": None,
-                          "inference_ms": None, "completed_at": time.monotonic()}
+                frame_num, _, _, track_ids = item
+                results = [self.processor._invalid(
+                    frame_num, track_id, f"inference error: {exc}")
+                    for track_id in track_ids]
             with self.lock:
-                self.result = result
+                # An in-flight batch may complete after a person disappeared.
+                # Keep useful one-frame-old results for still-active IDs, but
+                # never resurrect a track absent from the newest radar frame.
+                active = set(self.active_ids)
+                self.results = [result for result in results
+                                if result["track_id"] in active]

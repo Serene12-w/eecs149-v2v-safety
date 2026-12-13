@@ -129,6 +129,27 @@ def make_message(session_id, sequence, frame_num, timestamp_s, tracks):
             "association_valid": tracks["association_valid"], "tracks": compact}
 
 
+def select_mars_track_ids(tracks, indexes, max_tracks=2, pinned_track_id=None):
+    """Choose the best-supported live TI tracks for optional pose display."""
+
+    if max_tracks < 1:
+        raise ValueError("max_tracks must be positive")
+    support = {}
+    for value in indexes or ():
+        track_id = int(value)
+        support[track_id] = support.get(track_id, 0) + 1
+    live_ids = [int(track["id"]) for track in tracks]
+    if pinned_track_id is not None:
+        pinned_track_id = int(pinned_track_id)
+        return ([pinned_track_id]
+                if pinned_track_id in live_ids and support.get(pinned_track_id, 0)
+                else [])
+    order = {track_id: position for position, track_id in enumerate(live_ids)}
+    candidates = [track_id for track_id in live_ids if support.get(track_id, 0)]
+    candidates.sort(key=lambda track_id: (-support[track_id], order[track_id]))
+    return candidates[:max_tracks]
+
+
 def read_mount(path):
     mount = None
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -221,11 +242,16 @@ def main():
     parser.add_argument("--no-mars", action="store_true",
                         help="Disable experimental MARS pose overlay")
     parser.add_argument("--mars-model", type=Path, default=DEFAULT_MARS_MODEL)
-    parser.add_argument("--mars-track-id", type=int, default=0)
+    parser.add_argument("--mars-track-id", type=int,
+                        help="Only overlay this TI target ID (default: auto-select)")
+    parser.add_argument("--mars-max-tracks", type=int, default=2,
+                        help="Maximum simultaneous MARS skeletons (default: 2)")
     parser.add_argument("--mars-smooth-window", type=int, default=5)
     args = parser.parse_args()
     if args.print_every < 1:
         parser.error("--print-every must be positive")
+    if args.mars_max_tracks < 1:
+        parser.error("--mars-max-tracks must be positive")
 
     if args.no_gui:
         if not (args.cli_port and args.data_port and args.pi_ip) or args.heading_deg is None:
@@ -299,18 +325,25 @@ def send_radar(args, car, stop, publish=None):
                 return
             now = time.monotonic()
             processed = processor.process(frame_num, tracks, points, indexes, now)
-            if (mars is not None and processed["association_valid"] and
-                    previous_mars_points is not None):
-                mars.submit(processed["association_frame_num"], previous_mars_points,
-                            indexes, args.mars_track_id)
+            if mars is not None:
+                if (processed["association_valid"] and
+                        previous_mars_points is not None):
+                    track_ids = select_mars_track_ids(
+                        tracks, indexes, args.mars_max_tracks,
+                        args.mars_track_id)
+                    mars.submit(processed["association_frame_num"],
+                                previous_mars_points, indexes, track_ids)
+                else:
+                    mars.submit(frame_num, (), (), ())
             previous_mars_points = points
             if mars is not None:
-                pose = mars.latest()
-                if pose is not None:
+                poses = mars.latest()
+                for pose in poses:
                     pose["joints"] = (None if pose["joints"] is None else
                                       [processor.mounted_xyz(*joint)
                                        for joint in pose["joints"]])
-                    processed["mars_pose"] = pose
+                if poses:
+                    processed["mars_poses"] = poses
             message = make_message(session_id, sequence, frame_num,
                                    time.time(), processed)
             payload = json.dumps(message, allow_nan=False, separators=(",", ":")).encode("utf-8")
