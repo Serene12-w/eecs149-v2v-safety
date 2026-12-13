@@ -6,10 +6,16 @@ import math
 from pathlib import Path
 import socket
 import struct
+import threading
 import time
 from uuid import uuid4
 
-from .radar_pipeline import RadarProcessor
+if __package__:
+    from .radar_pipeline import RadarProcessor
+    from .pi_status_receiver import PiStatusReceiver
+else:
+    from radar_pipeline import RadarProcessor
+    from pi_status_receiver import PiStatusReceiver
 
 
 MAGIC = b"\x02\x01\x04\x03\x06\x05\x08\x07"
@@ -20,9 +26,11 @@ POINT_UNITS = struct.Struct("<5f")
 COMPRESSED_POINT = struct.Struct("<bbhHH")
 DEFAULT_CFG = Path(__file__).resolve().parent / "config" / "ISK_6m_default.cfg"
 
-def read_exact(port, size):
+def read_exact(port, size, stop=None):
     result = bytearray()
     while len(result) < size:
+        if stop is not None and stop.is_set():
+            raise TimeoutError("Stopping")
         chunk = port.read(size - len(result))
         if not chunk:
             raise TimeoutError("Incomplete radar frame")
@@ -30,24 +38,26 @@ def read_exact(port, size):
     return bytes(result)
 
 
-def read_frame(port):
+def read_frame(port, stop=None):
     window = b""
     while window != MAGIC:
+        if stop is not None and stop.is_set():
+            raise TimeoutError("Stopping")
         byte = port.read(1)
         if not byte:
             raise TimeoutError("No radar data")
         window = (window + byte)[-len(MAGIC):]
-    header = MAGIC + read_exact(port, HEADER.size - len(MAGIC))
+    header = MAGIC + read_exact(port, HEADER.size - len(MAGIC), stop)
     total_length = HEADER.unpack(header)[2]
     if not HEADER.size <= total_length <= 1_000_000:
         raise ValueError("Invalid radar frame length")
-    return header + read_exact(port, total_length - HEADER.size)
+    return header + read_exact(port, total_length - HEADER.size, stop)
 
 
 def parse_frame(packet):
     if len(packet) < HEADER.size:
         raise ValueError("Short radar frame")
-    magic, _, total_length, _, frame_num, _, _, num_tlvs, _ = HEADER.unpack_from(packet)
+    magic, _, total_length, _, frame_num, _, count, num_tlvs, _ = HEADER.unpack_from(packet)
     if magic != MAGIC or len(packet) != total_length or num_tlvs > 128:
         raise ValueError("Invalid radar frame header")
     tracks, points, indexes, offset = [], None, None, HEADER.size
@@ -87,6 +97,10 @@ def parse_frame(packet):
         elif kind == 1011:  # These IDs refer to the PREVIOUS frame's points.
             indexes = list(packet[offset:offset+length])
         offset += length
+    if (offset+31)//32*32 != total_length or (count and count != len(points or ())):
+        raise ValueError("Inconsistent radar packet length or point count")
+    if len({t["id"] for t in tracks}) != len(tracks):
+        raise ValueError("Duplicate target ID")
     return frame_num, tracks, points, indexes
 
 
@@ -140,30 +154,46 @@ def format_status(sequence, frame_num, processed, packet_bytes):
     return line if processed["tracks"] else line+" | no retained tracks"
 
 
-def send_cfg(cli, path):
+def send_cfg(cli, path, stop=None):
+    cli.reset_input_buffer()
     for raw in path.read_text(encoding="utf-8").splitlines():
+        if stop is not None and stop.is_set():
+            return
         line = raw.strip()
         if not line or line.startswith("%"):
             continue
         time.sleep(0.03)
         cli.write((line + "\n").encode("ascii"))
-        first, second = cli.readline(), cli.readline()
-        if not first or b"Error" in first + second or b"error" in first + second:
-            raise RuntimeError(f"Radar rejected cfg line: {line!r}: {first + second!r}")
+        echoed = False
+        for _ in range(8):
+            if stop is not None and stop.is_set():
+                return
+            reply = cli.readline()
+            if not reply or b"error" in reply.lower():
+                raise RuntimeError(f"Radar did not confirm {line!r}: {reply!r}")
+            if echoed and reply.strip().lower() == b"done":
+                break
+            echoed |= line.encode("ascii") in reply
+        else:
+            raise RuntimeError(f"Missing Done for {line!r}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Live TI 3D People Tracking UDP sender")
-    parser.add_argument("--cli-port", required=True, help="Radar configuration COM port")
-    parser.add_argument("--data-port", required=True, help="Radar data COM port")
-    parser.add_argument("--pi-ip", required=True, help="Raspberry Pi Wi-Fi IP address")
+    parser.add_argument("--cli-port", help="Radar configuration COM port")
+    parser.add_argument("--data-port", help="Radar data COM port")
+    parser.add_argument("--pi-ip", help="Raspberry Pi Wi-Fi IP address")
+    parser.add_argument("--no-gui", action="store_true", help="Run the terminal sender only")
     parser.add_argument("--cfg", type=Path, default=DEFAULT_CFG)
     parser.add_argument("--udp-port", type=int, default=5005)
+    parser.add_argument("--local-ip", help="Local WLAN IP for outgoing radar UDP")
+    parser.add_argument("--status-port", type=int, default=5006)
+    parser.add_argument("--status-timeout", type=float, default=1.)
     parser.add_argument("--cli-baud", type=int, default=115200)
     parser.add_argument("--data-baud", type=int, default=921600)
     parser.add_argument("--radar-x", type=float, default=2.50, help="Radar X in fixed world frame (m)")
     parser.add_argument("--radar-y", type=float, default=-0.80, help="Radar Y in fixed world frame (m)")
-    parser.add_argument("--heading-deg", type=float, required=True,
+    parser.add_argument("--heading-deg", type=float,
                         help="Radar forward yaw, degrees CCW from world +X; calibrate on site")
     parser.add_argument("--x-min", type=float, default=-0.30)
     parser.add_argument("--x-max", type=float, default=2.80)
@@ -188,6 +218,21 @@ def main():
     if args.print_every < 1:
         parser.error("--print-every must be positive")
 
+    if args.no_gui:
+        if not (args.cli_port and args.data_port and args.pi_ip) or args.heading_deg is None:
+            parser.error("--no-gui requires --cli-port, --data-port, --pi-ip and --heading-deg")
+        with PiStatusReceiver(args.local_ip or "0.0.0.0", args.status_port, args.status_timeout,
+                              expected_ip=args.pi_ip) as car:
+            send_radar(args, car, threading.Event())
+        return
+    if __package__:
+        from .dashboard import run_dashboard
+    else:
+        from dashboard import run_dashboard
+    run_dashboard(args, PiStatusReceiver, send_radar)
+
+
+def send_radar(args, car, stop, publish=None):
     height, azimuth, elevation = read_mount(args.cfg)
     processor = RadarProcessor(
         args.radar_x, args.radar_y, args.heading_deg,
@@ -207,29 +252,48 @@ def main():
 
     session_id = uuid4().hex[:12]
     sequence = 0
-    with serial.Serial(args.cli_port, args.cli_baud, timeout=0.6) as cli, \
+    with serial.Serial(args.cli_port, args.cli_baud, timeout=0.6, write_timeout=1) as cli, \
          serial.Serial(args.data_port, args.data_baud, timeout=0.6) as data, \
          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        send_cfg(cli, args.cfg)
+        udp.bind((args.local_ip or "0.0.0.0", 0))
+        send_cfg(cli, args.cfg, stop)
+        if stop.is_set():
+            return
         print(f"Radar started; UDP -> {args.pi_ip}:{args.udp_port}; session={session_id}", flush=True)
         print(f"W origin=B start, +X=B forward, +Y=B left; "
               f"A=({args.radar_x:.2f},{args.radar_y:.2f})m yaw={args.heading_deg:.1f}deg; "
               f"ROI=({args.x_min},{args.x_max},{args.y_min},{args.y_max})m; "
               f"mount=({height},{azimuth},{elevation})", flush=True)
-        while True:
+        while not stop.is_set():
             try:
-                frame_num, tracks, points, indexes = parse_frame(read_frame(data))
+                frame_num, tracks, points, indexes = parse_frame(read_frame(data, stop))
             except (TimeoutError, ValueError) as exc:
-                print(f"Skipped frame: {exc}", flush=True)
+                if stop.is_set():
+                    return
+                print(f"Skipped frame: {exc}\n{car.format_status()}", flush=True)
                 continue  # No packet means lost sensor data, not an empty scene.
-            processed = processor.process(frame_num, tracks, points, indexes, time.monotonic())
+            if stop.is_set():
+                return
+            now = time.monotonic()
+            processed = processor.process(frame_num, tracks, points, indexes, now)
             message = make_message(session_id, sequence, frame_num,
                                    time.time(), processed)
             payload = json.dumps(message, allow_nan=False, separators=(",", ":")).encode("utf-8")
-            udp.sendto(payload, (args.pi_ip, args.udp_port))
-            sequence += 1
-            if sequence % args.print_every == 0:
-                print(format_status(sequence, frame_num, processed, len(payload)), flush=True)
+            try:
+                udp.sendto(payload, (args.pi_ip, args.udp_port))
+                sequence += 1
+            except OSError as exc:
+                processed["udp_failed"] = True
+                print(f"Radar UDP send failed: {exc}", flush=True)
+            if publish is not None:
+                cloud = None if points is None else [
+                    (*processor.mounted_xyz(x, y, z), snr) for x, y, z, snr in points]
+                targets = [(t["id"], *processor.mounted_xyz(t["x_m"], t["y_m"], t["z_m"]))
+                           for t in tracks]
+                publish((now, frame_num, cloud, targets, processed, height))
+            if not processed.get("udp_failed") and sequence % args.print_every == 0:
+                print(format_status(sequence, frame_num, processed, len(payload)) +
+                      "\n" + car.format_status(), flush=True)
 
 
 if __name__ == "__main__":

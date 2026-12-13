@@ -1,4 +1,4 @@
-# Real radar → UDP → ROS 2
+# Vehicle A: stationary radar → UDP → ROS 2
 
 This folder is for the real IWR6843ISK and Kobuki demonstration. It does not
 change the software simulation. Radar A is fixed; B starts at the world origin
@@ -20,9 +20,10 @@ and drives toward the crossing.
   supported outward motion beyond the experiment area plus 0.15 m for 0.30 s.
 - The terminal shows world position, velocity, states, point count, age, and
   UDP bytes. UDP contains **track summaries only**, never the point cloud.
-- `pi_ros_bridge.py` publishes validated snapshots as `std_msgs/msg/String`
-  on `/pedestrian/tracks`. Pi risk judgment and Kobuki speed control are not
-  yet implemented in this folder.
+- `pi_status_receiver.py` receives Vehicle B's controller status on UDP 5006
+  in a background thread. The sender shows state, risk, reason, world x/y,
+  yaw, commanded/measured speed and world lateral velocity in the same terminal.
+- The bridge, safety FSM and Kobuki ROS nodes live in [`../vehicle_b`](../vehicle_b/README.md).
 
 ## Coordinates and calibration
 
@@ -35,8 +36,9 @@ The sender transforms target **position and velocity** into the world frame.
 `--heading-deg` measures radar forward direction counterclockwise from
 world `+X`. Aiming exactly at C gives about 122° on the diagram, while the
 walking replay suggested about 141° if the path followed the marked lines.
-Neither is a final measured installation angle; the argument is required at
-startup. Height and tilt come from `sensorPosition` in the exact cfg sent
+Neither is a final measured installation angle. The dashboard suggests
+122° until you enter the measured angle. Height and tilt come from
+`sensorPosition` in the exact cfg sent
 to the radar. The current cfg has `sensorPosition 1.5 0 15`.
 
 The initial experiment bounds are `x=[-0.30,2.80]` and
@@ -62,23 +64,49 @@ From the project root, run:
 
 ```bash
 source /opt/ros/humble/setup.bash
-python3 -m hardware.pi_ros_bridge --udp-port 5005
+python3 -m vehicle_b.pi_ros_bridge --udp-port 5005
 ```
 
 Use the ROS 2 distribution actually installed on the Pi.
+For vehicle feedback, also start the controller and status sender as shown
+in the [Vehicle B instructions](../vehicle_b/README.md#run).
 
 ### Windows radar computer
 
 From the `eecs149-v2v-safety` project root:
 
 ```powershell
-python -m pip install pyserial
+python -m pip install pyserial PySide6
 python -m serial.tools.list_ports
-python -m hardware.ti_radar_sender --cli-port COM3 --data-port COM4 --pi-ip 192.168.1.42 --heading-deg 141
+python vehicle_a/ti_radar_sender.py
 ```
 
-Replace the COM ports, Pi IP address, and radar heading with the actual
-values measured at the experiment site.
+The first launch opens connection settings. Blank fields use COM3 (CLI),
+COM4 (data), 172.20.10.2 (Pi), 0.0.0.0 (automatic local routing) and 122°.
+Check these examples against your installation. Save to connect and reuse
+`vehicle_a/config/connection.local.json` on subsequent launches. Use
+**Settings** to edit or reconnect. Saving restarts the sender and reconfigures
+the radar. Command-line values override saved fields for that run.
+
+- Select **Day** or **Night** to switch colors without reconnecting. The
+  dashboard remembers the last choice and defaults to Night on first launch.
+- The map draws the start, radar direction, B's odometry and filtered tracks.
+  Road markings and the direction sector are illustrative. Missing or stale
+  poses hide B. The **5 s projection** assumes a fixed yaw and command
+  speed for five seconds, matching the simulation in `v2v/risk.py`. It
+  disappears at STOP, when stationary, or if pose, yaw or command speed
+  is unavailable. The overlay has no effect on driving decisions.
+- The state diagram highlights B's reported state. A stale relay or controller
+  clears the highlight. Data quality is shown separately.
+- The 3D view applies `sensorPosition 1.5 0 15` from the supplied cfg to both
+  points and TI targets. Z is height above the floor. The map additionally
+  applies world yaw and position. The radar view expands as needed to fit
+  incoming points at default zoom. Drag to rotate, scroll to zoom and
+  double-click to reset. A frame gap over
+  `--max-frame-gap` clears old radar data. The point cloud stays on A.
+
+Close the window or press Ctrl+C to stop. For terminal-only operation without
+PySide6 or saved settings, pass `--no-gui` and all four connection arguments.
 
 ### Ubuntu radar computer
 
@@ -87,7 +115,7 @@ From the project root:
 ```bash
 python3 -m pip install pyserial
 python3 -m serial.tools.list_ports
-python3 -m hardware.ti_radar_sender --cli-port /dev/ttyACM0 --data-port /dev/ttyACM1 --pi-ip 192.168.1.42 --heading-deg 141
+python3 -m vehicle_a.ti_radar_sender --no-gui --cli-port /dev/ttyACM0 --data-port /dev/ttyACM1 --pi-ip 172.20.10.2 --heading-deg 122
 ```
 
 Replace the example device names after identifying the CLI and data ports.
@@ -96,7 +124,7 @@ Replace the example device names after identifying the CLI and data ports.
 
 The default radar configuration file is included in the repository:
 
-`hardware/config/ISK_6m_default.cfg`
+`vehicle_a/config/ISK_6m_default.cfg`
 
 The sender automatically resolves the configuration path relative to
 `ti_radar_sender.py`, so no machine-specific absolute path is required.
@@ -109,12 +137,16 @@ Default baud rates:
 - CLI port: 115200
 - Data port: 921600
 
-**141° is only a provisional walking-data estimate**, not a calibrated
-installation angle. Measure the actual radar heading before the experiment.
+122° is the diagram angle when A faces the crossing center; the earlier
+141° walking-data estimate is also provisional. Measure the actual installation.
+The sender expects positive yaw from world +X toward +Y.
 
 ### Monitoring and filtering options
 
 - `--print-every 10`: reduce terminal output.
+- `--local-ip`: bind radar UDP and status reception to the local WLAN IP.
+  Default `0.0.0.0` uses normal routing. IPs in examples must be replaced.
+- `--status-port 5006`, `--status-timeout 1.0`: status listening port and stale threshold.
 - `--confirm-points`: adjust the point support threshold (default: 15).
 - `--gate-m`: adjust the spatial consistency threshold (default: 0.40 m).
 - `--coast-duration`: adjust the track loss threshold (default: 1.0 s).
@@ -123,6 +155,11 @@ installation angle. Measure the actual radar heading before the experiment.
 - `--max-frame-gap`: adjust the maximum valid frame interval (default: 0.25 s).
 
 Press Ctrl+C to stop the sender.
+Stop old status receivers before starting this sender (they share port 5006).
+Vehicle B must target the Windows WLAN IP, not its own IP. `CAR WAITING` means
+no valid packet yet; `CAR STALE` means network silence or stale controller
+data from the relay. `received_age` is local receive age, not network latency.
+Radar and car summaries are latest independent samples, not synchronized poses.
 
 On the Pi, monitor the forwarded JSON messages with:
 
@@ -160,8 +197,10 @@ Each valid radar frame produces one UTF-8 JSON datagram. Example:
 **text labels, not calibrated probabilities**. A valid empty scene has
 `"tracks":[]`; a UART failure sends no packet. On the Pi, use the **Pi's
 receive clock** for network-staleness detection. A rising `sensor_epoch`
-means the radar frame counter restarted; treat the scene as unknown until
-fresh tracks are confirmed. LOST is not automatic clearance to resume B.
+means the radar frame counter restarted. The current B controller preserves
+the original region/activity decisions, including ignoring LOST targets;
+it does not add a reset latch or occupancy-memory stop. See the
+[current B policy](../vehicle_b/README.md#original-control-rules).
 
 Activity uses the median planar speed over the last 0.30 s of supported
 frames: STATIONARY ≤0.10 m/s, SLOW_MOVING (0.10,0.40] m/s, MOVING >0.40 m/s.
@@ -175,11 +214,19 @@ probability classifications. The speed-change label uses a provisional
 ## Check
 
 ```powershell
-python -m unittest discover -s hardware/tests -p 'test_*.py'
+python -m unittest discover -s vehicle_a/tests -p 'test_*.py'
 ```
 
-Tests cover binary parsing, delayed association, coordinate conversion,
-confirmation, weak support, ambiguity, coasting, and exit. Two replay groups
-were also checked offline after undoing Visualizer display transforms. Live
-serial throughput, Wi-Fi timing, Pi ROS 2, and Kobuki still need hardware
-testing.
+To repeat the offline comparison against the four local xWR6843 recording
+sets, run the following from the project root with TI's bundled Python.
+
+```powershell
+C:\ti\prople_tracking_3D\python310\python.exe -B -m vehicle_a.tests.check_ti_replay C:\ti\prople_tracking_3D
+```
+
+The check recovers quantized values from the JSON snapshots, reconstructs
+the relevant TLVs, and compares the local decoder and mounted coordinates
+with TI's parser and rotation. It skips ZIP duplicates and sends no packets.
+The recordings contain both raw and already transformed frames. They do
+not include original UART bytes or ground truth for detection accuracy.
+Live serial throughput, Wi-Fi timing and vehicle behavior require hardware tests.
