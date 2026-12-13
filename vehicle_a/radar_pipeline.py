@@ -1,5 +1,7 @@
 """Small stateful filter for TI tracks and their one-frame-delayed point support."""
 
+from __future__ import annotations
+
 from collections import deque
 from dataclasses import dataclass, field
 import math
@@ -239,7 +241,9 @@ class RadarProcessor:
             state.last_seen = now
             cloud = groups.get(tid, []) if valid else []
             support = len(cloud) if valid else None
-            snr = round(median(p[3] for p in cloud), 2) if cloud else None
+            # Live points contain x,y,z,doppler,snr.  Four-value synthetic
+            # fixtures remain supported by treating their last value as SNR.
+            snr = round(median(p[-1] for p in cloud), 2) if cloud else None
             center = centers.get(tid)
             back = (world["x_m"]-world["vx_mps"]*dt,
                     world["y_m"]-world["vy_mps"]*dt)

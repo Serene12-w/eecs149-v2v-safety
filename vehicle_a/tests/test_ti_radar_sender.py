@@ -65,6 +65,13 @@ class TiRadarSenderTests(unittest.TestCase):
             "association_valid": False, "sensor_epoch": 0, "tracks": [],
         })
 
+    def test_experimental_pose_is_not_sent_to_vehicle_b(self):
+        processed = {"tracks": [], "association_valid": True, "sensor_epoch": 0,
+                     "mars_pose": {"valid": True, "joints": [[0, 0, 0]]*19}}
+        message = make_message("trial", 8, 44, 1234.57, processed)
+        self.assertNotIn("mars_pose", message)
+        self.assertNotIn("joints", str(message))
+
     def test_compressed_cloud_and_target_indexes_are_decoded(self):
         units = struct.pack("<5f", 0.01, 0.01, 0.1, 0.01, 0.1)
         points = units + struct.pack("<bbhHH", 0, 0, 0, 100, 50)
@@ -80,7 +87,8 @@ class TiRadarSenderTests(unittest.TestCase):
         self.assertEqual(len(cloud), 2)
         self.assertAlmostEqual(cloud[0][0], 0.0)
         self.assertAlmostEqual(cloud[0][1], 1.0)
-        self.assertAlmostEqual(cloud[0][3], 5.0, places=6)
+        self.assertAlmostEqual(cloud[0][3], 0.0, places=6)
+        self.assertAlmostEqual(cloud[0][4], 5.0, places=6)
 
     def test_truncated_frame_is_rejected(self):
         with self.assertRaises(ValueError):

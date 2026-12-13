@@ -1,6 +1,7 @@
 """Filter live TI 3D People Tracking frames and send world-frame tracks by UDP."""
 
 import argparse
+from contextlib import nullcontext
 import json
 import math
 from pathlib import Path
@@ -25,6 +26,8 @@ TARGET = struct.Struct("<I27f")
 POINT_UNITS = struct.Struct("<5f")
 COMPRESSED_POINT = struct.Struct("<bbhHH")
 DEFAULT_CFG = Path(__file__).resolve().parent / "config" / "ISK_6m_default.cfg"
+DEFAULT_MARS_MODEL = (Path(__file__).resolve().parents[1] /
+                      "eecs149-v2v" / "MARS" / "model" / "MARS.h5")
 
 def read_exact(port, size, stop=None):
     result = bytearray()
@@ -85,15 +88,16 @@ def parse_frame(packet):
                 raise ValueError("Nonfinite point units")
             points = []
             for pos in range(offset+POINT_UNITS.size, offset+length, COMPRESSED_POINT.size):
-                elev, azim, _, rng, snr = COMPRESSED_POINT.unpack_from(packet, pos)
+                elev, azim, doppler, rng, snr = COMPRESSED_POINT.unpack_from(packet, pos)
                 elevation, azimuth = elev*units[0], azim*units[1]
                 radius = rng*units[3]
-                xyz_snr = (radius*math.sin(azimuth)*math.cos(elevation),
-                           radius*math.cos(azimuth)*math.cos(elevation),
-                           radius*math.sin(elevation), snr*units[4])
-                if not all(map(math.isfinite, xyz_snr)):
+                xyz_doppler_snr = (radius*math.sin(azimuth)*math.cos(elevation),
+                                   radius*math.cos(azimuth)*math.cos(elevation),
+                                   radius*math.sin(elevation), doppler*units[2],
+                                   snr*units[4])
+                if not all(map(math.isfinite, xyz_doppler_snr)):
                     raise ValueError("Nonfinite radar point")
-                points.append(xyz_snr)
+                points.append(xyz_doppler_snr)
         elif kind == 1011:  # These IDs refer to the PREVIOUS frame's points.
             indexes = list(packet[offset:offset+length])
         offset += length
@@ -214,6 +218,11 @@ def main():
     parser.add_argument("--predict-duration", type=float, default=0.50)
     parser.add_argument("--max-frame-gap", type=float, default=0.25)
     parser.add_argument("--print-every", type=int, default=1, help="Print every N sent frames")
+    parser.add_argument("--no-mars", action="store_true",
+                        help="Disable experimental MARS pose overlay")
+    parser.add_argument("--mars-model", type=Path, default=DEFAULT_MARS_MODEL)
+    parser.add_argument("--mars-track-id", type=int, default=0)
+    parser.add_argument("--mars-smooth-window", type=int, default=5)
     args = parser.parse_args()
     if args.print_every < 1:
         parser.error("--print-every must be positive")
@@ -250,9 +259,23 @@ def send_radar(args, car, stop, publish=None):
 
     import serial  # Only the radar computer needs pyserial.
 
+    mars_context = nullcontext(None)
+    if not args.no_mars:
+        try:
+            if __package__:
+                from .mars_pose import MarsPoseWorker
+            else:
+                from mars_pose import MarsPoseWorker
+            mars_context = MarsPoseWorker(args.mars_model, args.mars_smooth_window)
+            print(f"Experimental MARS overlay enabled: {args.mars_model}", flush=True)
+        except Exception as exc:
+            print(f"MARS overlay disabled: {exc}", flush=True)
+
     session_id = uuid4().hex[:12]
     sequence = 0
-    with serial.Serial(args.cli_port, args.cli_baud, timeout=0.6, write_timeout=1) as cli, \
+    previous_mars_points = None
+    with mars_context as mars, \
+         serial.Serial(args.cli_port, args.cli_baud, timeout=0.6, write_timeout=1) as cli, \
          serial.Serial(args.data_port, args.data_baud, timeout=0.6) as data, \
          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.bind((args.local_ip or "0.0.0.0", 0))
@@ -276,6 +299,18 @@ def send_radar(args, car, stop, publish=None):
                 return
             now = time.monotonic()
             processed = processor.process(frame_num, tracks, points, indexes, now)
+            if (mars is not None and processed["association_valid"] and
+                    previous_mars_points is not None):
+                mars.submit(processed["association_frame_num"], previous_mars_points,
+                            indexes, args.mars_track_id)
+            previous_mars_points = points
+            if mars is not None:
+                pose = mars.latest()
+                if pose is not None:
+                    pose["joints"] = (None if pose["joints"] is None else
+                                      [processor.mounted_xyz(*joint)
+                                       for joint in pose["joints"]])
+                    processed["mars_pose"] = pose
             message = make_message(session_id, sequence, frame_num,
                                    time.time(), processed)
             payload = json.dumps(message, allow_nan=False, separators=(",", ":")).encode("utf-8")
@@ -287,7 +322,7 @@ def send_radar(args, car, stop, publish=None):
                 print(f"Radar UDP send failed: {exc}", flush=True)
             if publish is not None:
                 cloud = None if points is None else [
-                    (*processor.mounted_xyz(x, y, z), snr) for x, y, z, snr in points]
+                    (*processor.mounted_xyz(*point[:3]), point[-1]) for point in points]
                 targets = [(t["id"], *processor.mounted_xyz(t["x_m"], t["y_m"], t["z_m"]))
                            for t in tracks]
                 publish((now, frame_num, cloud, targets, processed, height))
