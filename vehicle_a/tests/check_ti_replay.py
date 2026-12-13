@@ -97,7 +97,8 @@ def compare(root):
                 if points:
                     cloud = ref["pointCloud"]
                     xyz = np.asarray(points)[:, :3]
-                    assert np.array_equal(np.asarray(points)[:, 3], cloud[:, 4])
+                    assert np.array_equal(np.asarray(points)[:, 3], cloud[:, 3])
+                    assert np.array_equal(np.asarray(points)[:, 4], cloud[:, 4])
                     mounted = np.array([processor.mounted_xyz(*q) for q in xyz])
                     oracle = cloud[:, :3] @ rotation.T + [0, 0, height]
                     recorded = np.asarray(frame["pointCloud"])[:, :3]

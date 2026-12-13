@@ -24,6 +24,9 @@ and drives toward the crossing.
   in a background thread. The sender shows state, risk, reason, world x/y,
   yaw, commanded/measured speed and world lateral velocity in the same terminal.
 - The bridge, safety FSM and Kobuki ROS nodes live in [`../vehicle_b`](../vehicle_b/README.md).
+- When enabled, an experimental MARS worker keeps only the latest associated
+  point cloud and overlays a 19-joint pose in the dashboard's 3D panel.  The
+  pose is visualization-only and is never included in Vehicle B's UDP message.
 
 ## Coordinates and calibration
 
@@ -76,7 +79,7 @@ in the [Vehicle B instructions](../vehicle_b/README.md#run).
 From the `eecs149-v2v-safety` project root:
 
 ```powershell
-python -m pip install pyserial PySide6
+python -m pip install pyserial PySide6 numpy tensorflow
 python -m serial.tools.list_ports
 python vehicle_a/ti_radar_sender.py
 ```
@@ -153,6 +156,11 @@ The sender expects positive yaw from world +X toward +Y.
 - `--exit-buffer-m`: adjust the ROI exit buffer (default: 0.15 m).
 - `--exit-duration`: adjust the exit confirmation time (default: 0.30 s).
 - `--max-frame-gap`: adjust the maximum valid frame interval (default: 0.25 s).
+- `--no-mars`: run the dashboard without loading TensorFlow or the experimental
+  MARS model.  By default the model is read from
+  `eecs149-v2v/MARS/model/MARS.h5`; override it with `--mars-model PATH`.
+- `--mars-track-id`: target ID used for the experimental pose overlay (default: 0).
+- `--mars-smooth-window`: median pose window (default: 5 frames).
 
 Press Ctrl+C to stop the sender.
 Stop old status receivers before starting this sender (they share port 5006).

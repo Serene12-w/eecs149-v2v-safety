@@ -34,6 +34,13 @@ REASONS = {"CLEAR": "Crosswalk clear", "CROSSWALK_OCCUPIED": "Crosswalk occupied
            "PEDESTRIAN_STARTING_OR_ACCELERATING": "Pedestrian starting or accelerating",
            "YIELD_AT_STOP_LINE": "Yielding at the stop line", "GOAL_REACHED": "Destination reached",
            "RADAR_STALE": "Radar data timed out on Vehicle B"}
+MARS_CONNECTIONS = [
+    (0, 1), (1, 18), (18, 2), (2, 3),
+    (18, 4), (4, 5), (5, 6),
+    (18, 7), (7, 8), (8, 9),
+    (0, 10), (10, 11), (11, 12), (12, 13),
+    (0, 14), (14, 15), (15, 16), (16, 17),
+]
 
 
 def connection(values):
@@ -476,9 +483,13 @@ class Dashboard(QWidget):
         rect = self.viewport
         x, y = rect.left(), rect.top()
         label(p, rect.right()-311, 362, "Drag to rotate  ·  Scroll to zoom  ·  Double-click to reset", c.muted, 12)
-        points, targets, height = None, [], 0
+        points, targets, height, mars_pose = None, [], 0, None
         if radar:
             _, fn, points, targets, processed, height = radar
+            mars_pose = processed.get("mars_pose")
+            if (mars_pose and
+                    time.monotonic()-mars_pose.get("completed_at", 0) > 0.5):
+                mars_pose = None
             status = f"{len(targets)} target{'s' if len(targets) != 1 else ''} detected" if targets else "No targets detected"
             assoc = "Associated" if processed["association_valid"] else "No association"
             count = "No point cloud" if points is None else f"{len(points)} pts"
@@ -495,7 +506,10 @@ class Dashboard(QWidget):
         # Expand to include distant returns without zooming in and out each frame.
         xy = [rotate(u, v, z) for u, v, z, _ in points or ()]
         centers = [rotate(u, v, z) for _, u, v, z in targets]
-        for dx, dy in xy + centers + [rotate(0, 0, height)]:
+        pose_joints = (mars_pose.get("joints") if mars_pose and
+                       mars_pose.get("valid") else None)
+        pose_xy = [rotate(*joint) for joint in pose_joints or ()]
+        for dx, dy in xy + centers + pose_xy + [rotate(0, 0, height)]:
             self.span_x = max(self.span_x, abs(dx))
             self.span_y = max(self.span_y, abs(dy))
         scale = min((rect.width()/2-16)/self.span_x, (rect.height()/2-16)/self.span_y)*self.zoom
@@ -521,6 +535,12 @@ class Dashboard(QWidget):
         for coords, (_, _, _, snr) in zip(xy, points or ()):
             px, py = screen(*coords)
             box(p, px-2, py-2, 4, 4, c.teal if snr >= 10 else c.blue, r=2)
+        if pose_joints:
+            for start, end in MARS_CONNECTIONS:
+                line(p, *screen(*pose_xy[start]), *screen(*pose_xy[end]), c.blue, 2)
+            for coords in pose_xy:
+                px, py = screen(*coords)
+                box(p, px-3, py-3, 6, 6, c.blue, c.text, 3)
         for coords, (tid, u, v, _) in zip(centers, targets):
             px, py = screen(*coords)
             line(p, px, py, *project(u,v,0), c.amber)
@@ -535,4 +555,10 @@ class Dashboard(QWidget):
         p.restore()
         label(p, x, rect.bottom()+31, "●  Returns", c.teal, 13)
         label(p, x+102, rect.bottom()+31, "◎  TI targets", c.amber, 13)
+        if mars_pose:
+            timing = mars_pose.get("inference_ms")
+            mars_text = (f"●  MARS {timing:.0f} ms" if mars_pose.get("valid") and
+                         timing is not None else "●  MARS invalid")
+            label(p, x+217, rect.bottom()+31, mars_text,
+                  c.blue if mars_pose.get("valid") else c.stop, 13)
         label(p, rect.right()-186, rect.bottom()+31, "Ground frame   /   1 m grid", c.muted, 13)
