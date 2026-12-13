@@ -228,6 +228,8 @@ def main():
         parser.error("--print-every must be positive")
 
     if args.no_gui:
+        if args.pi_ip == "0.0.0.0":
+            parser.error("--pi-ip must specify Vehicle B's actual IP address")
         if not (args.cli_port and args.data_port and args.pi_ip) or args.heading_deg is None:
             parser.error("--no-gui requires --cli-port, --data-port, --pi-ip and --heading-deg")
         with PiStatusReceiver(args.local_ip or "0.0.0.0", args.status_port, args.status_timeout,

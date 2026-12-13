@@ -85,8 +85,11 @@ python vehicle_a/ti_radar_sender.py
 ```
 
 The first launch opens connection settings. Blank fields use COM3 (CLI),
-COM4 (data), 172.20.10.2 (Pi), 0.0.0.0 (automatic local routing) and 122°.
-Check these examples against your installation. Save to connect and reuse
+COM4 (data), 0.0.0.0 for both IP fields and 122°.
+Local IP uses automatic routing. With Vehicle B IP set to 0.0.0.0, the
+dashboard accepts valid telemetry from any source and disables radar sending.
+Enter the Pi's actual IP to filter telemetry and enable **Send to B**.
+Save to connect and reuse
 `vehicle_a/config/connection.local.json` on subsequent launches. Use
 **Settings** to edit or reconnect. Saving restarts the sender and reconfigures
 the radar. Command-line values override saved fields for that run.

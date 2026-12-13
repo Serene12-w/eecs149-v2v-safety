@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFormLay
 
 
 SETTINGS = Path(__file__).with_name("config") / "connection.local.json"
-DEFAULTS = dict(cli_port="COM3", data_port="COM4", pi_ip="172.20.10.2",
+DEFAULTS = dict(cli_port="COM3", data_port="COM4", pi_ip="0.0.0.0",
                 local_ip="0.0.0.0", heading_deg=122.0)
 NIGHT = Namespace(
     bg="#08101b", panel="#101d2c", line="#26394c", text="#eef6ff", muted="#97adc2",
@@ -60,7 +60,7 @@ def configure(values, parent=None):
     form = QFormLayout(dialog)
     form.setContentsMargins(26, 22, 26, 22)
     form.setSpacing(12)
-    form.addRow(QLabel("Blank fields use the defaults shown below.\nSet the heading to match the radar installation."))
+    form.addRow(QLabel("Blank fields use the defaults shown below.\nEnter Vehicle B's IP to send radar data.\nSet the heading to match the radar installation."))
     fields = {}
     for key, label in zip(DEFAULTS, ("CLI port", "Data port", "Vehicle B IP", "Local IP", "Radar heading (°)")):
         fields[key] = QLineEdit(str(values.get(key, "")))
@@ -110,7 +110,7 @@ def run_dashboard(args, receiver, sender):
         try:
             cfg = connection(values)
             car = receiver(cfg["local_ip"], args.status_port, args.status_timeout,
-                           expected_ip=cfg["pi_ip"])
+                           expected_ip=None if cfg["pi_ip"] == "0.0.0.0" else cfg["pi_ip"])
         except (OSError, ValueError) as exc:
             QMessageBox.warning(None, "Connection failed", str(exc))
             values = configure(values)
@@ -243,7 +243,13 @@ class Dashboard(QWidget):
         self.send_enabled = threading.Event()
         self.send_button = QPushButton("Send to B", self)
         self.send_button.setCheckable(True)
-        self.send_button.setToolTip(f"Stream live radar tracks to {args.pi_ip}:{args.udp_port}")
+        if args.pi_ip == "0.0.0.0":
+            self.send_button.setText("Set B IP")
+            self.send_button.setCheckable(False)
+            self.send_button.clicked.connect(self.change_settings)
+            self.send_button.setToolTip("Enter Vehicle B IP in Settings to enable sending")
+        else:
+            self.send_button.setToolTip(f"Stream live radar tracks to {args.pi_ip}:{args.udp_port}")
         self.send_button.toggled.connect(self.toggle_sending)
         self.send_button.setEnabled(False)
         self.refresh = QPushButton("Refresh Radar", self)
