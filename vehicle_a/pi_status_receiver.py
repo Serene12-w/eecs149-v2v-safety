@@ -45,6 +45,7 @@ class PiStatusReceiver:
         if not math.isfinite(stale_seconds) or stale_seconds <= 0:
             raise ValueError("Status timeout must be finite and positive")
         self.stale_seconds, self.expected_ip = stale_seconds, expected_ip
+        self.on_status = None
         self._latest, self._received, self._dropped = None, None, 0
         self._lock, self._stop = threading.Lock(), threading.Event()
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -87,6 +88,8 @@ class PiStatusReceiver:
                     self._dropped += 1
                     continue
                 self._latest, self._received = msg, time.monotonic()
+                if self.on_status:
+                    self.on_status("vehicle", time.perf_counter(), msg)
 
     def snapshot(self, now=None):
         """Read the latest packet and its freshness without consuming it."""

@@ -3,3 +3,4 @@ __pycache__/
 .venv/
 .pytest_cache/
 vehicle_a/config/connection.local.json
+vehicle_a/experiments/
