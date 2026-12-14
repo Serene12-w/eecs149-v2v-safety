@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from vehicle_a.ti_radar_sender import (
-    MAGIC, format_status, make_message, parse_frame, read_frame, read_mount, send_cfg
+    MAGIC, format_status, make_message, parse_frame, read_frame, read_mount,
+    select_mars_track_ids, send_cfg
 )
 
 
@@ -67,10 +68,19 @@ class TiRadarSenderTests(unittest.TestCase):
 
     def test_experimental_pose_is_not_sent_to_vehicle_b(self):
         processed = {"tracks": [], "association_valid": True, "sensor_epoch": 0,
-                     "mars_pose": {"valid": True, "joints": [[0, 0, 0]]*19}}
+                     "mars_poses": [{"valid": True, "joints": [[0, 0, 0]]*19}]}
         message = make_message("trial", 8, 44, 1234.57, processed)
-        self.assertNotIn("mars_pose", message)
+        self.assertNotIn("mars_poses", message)
         self.assertNotIn("joints", str(message))
+
+    def test_mars_auto_selects_two_best_supported_live_tracks(self):
+        tracks = [{"id": 0}, {"id": 2}, {"id": 4}]
+        indexes = [0]*12 + [2]*20 + [4]*5 + [255]*30
+        self.assertEqual(select_mars_track_ids(tracks, indexes), [2, 0])
+        self.assertEqual(select_mars_track_ids(
+            tracks, indexes, max_tracks=2, pinned_track_id=4), [4])
+        self.assertEqual(select_mars_track_ids(
+            tracks, indexes, max_tracks=2, pinned_track_id=9), [])
 
     def test_compressed_cloud_and_target_indexes_are_decoded(self):
         units = struct.pack("<5f", 0.01, 0.01, 0.1, 0.01, 0.1)

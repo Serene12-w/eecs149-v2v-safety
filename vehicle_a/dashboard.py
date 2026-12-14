@@ -566,14 +566,20 @@ class Dashboard(QWidget):
         x, y = rect.left(), rect.top()
         if rect.width()-256/self.scale > 360:
             label(p, x+154, 362, "Drag to rotate  ·  Scroll to zoom", c.muted, 12)
-        points, targets, height, mars_pose = None, [], 0, None
+        points, targets, height, mars_poses = None, [], 0, []
         if radar:
             _, fn, points, targets, processed, height = radar
             if self.mars_session and processed.get("mars_session") is self.mars_session:
-                mars_pose = processed.get("mars_pose")
-            if (mars_pose and
-                    time.monotonic()-mars_pose.get("completed_at", 0) > 0.5):
-                mars_pose = None
+                mars_poses = processed.get("mars_poses")
+                # Keep old recorded samples usable while the live sender
+                # migrates from the original one-pose field.
+                if mars_poses is None:
+                    old_pose = processed.get("mars_pose")
+                    mars_poses = [old_pose] if old_pose else []
+            now = time.monotonic()
+            mars_poses = [pose for pose in mars_poses
+                          if now-pose.get("completed_at", 0) <= 0.5]
+            mars_poses.sort(key=lambda pose: pose.get("track_id", -1))
             status = f"{len(targets)} target{'s' if len(targets) != 1 else ''} detected" if targets else "No targets detected"
             assoc = "Associated" if processed["association_valid"] else "No association"
             count = "No point cloud" if points is None else f"{len(points)} pts"
@@ -590,10 +596,17 @@ class Dashboard(QWidget):
         # Expand to include distant returns without zooming in and out each frame.
         xy = [rotate(u, v, z) for u, v, z, _ in points or ()]
         centers = [rotate(u, v, z) for _, u, v, z in targets]
-        pose_joints = (mars_pose.get("joints") if mars_pose and
-                       mars_pose.get("valid") else None)
-        pose_xy = [rotate(*joint) for joint in pose_joints or ()]
-        for dx, dy in xy + centers + pose_xy + [rotate(0, 0, height)]:
+        pose_colors = (c.blue, c.stop)
+        visible_poses = []
+        for index, pose in enumerate(mars_poses):
+            joints = pose.get("joints") if pose.get("valid") else None
+            if joints is not None:
+                visible_poses.append((pose, joints,
+                                      [rotate(*joint) for joint in joints],
+                                      pose_colors[index % len(pose_colors)]))
+        all_pose_xy = [coords for _, _, pose_xy, _ in visible_poses
+                       for coords in pose_xy]
+        for dx, dy in xy + centers + all_pose_xy + [rotate(0, 0, height)]:
             self.span_x = max(self.span_x, abs(dx))
             self.span_y = max(self.span_y, abs(dy))
         scale = min((rect.width()/2-16)/self.span_x, (rect.height()/2-16)/self.span_y)*self.zoom
@@ -619,12 +632,18 @@ class Dashboard(QWidget):
         for coords, (_, _, _, snr) in zip(xy, points or ()):
             px, py = screen(*coords)
             box(p, px-2, py-2, 4, 4, c.teal if snr >= 10 else c.blue, r=2)
-        if pose_joints:
+        for pose, pose_joints, pose_xy, pose_color in visible_poses:
             for start, end in MARS_CONNECTIONS:
-                line(p, *screen(*pose_xy[start]), *screen(*pose_xy[end]), c.blue, 2)
+                line(p, *screen(*pose_xy[start]), *screen(*pose_xy[end]),
+                     pose_color, 2)
             for coords in pose_xy:
                 px, py = screen(*coords)
-                box(p, px-3, py-3, 6, 6, c.blue, c.text, 3)
+                box(p, px-3, py-3, 6, 6, pose_color, c.text, 3)
+            anchor_x, anchor_y = screen(*pose_xy[18])
+            state = " HOLD" if pose.get("held") else ""
+            label(p, anchor_x+8, anchor_y-8,
+                  f"MARS #{pose.get('track_id', '?')}{state}",
+                  pose_color, 12, True)
         for coords, (tid, u, v, _) in zip(centers, targets):
             px, py = screen(*coords)
             line(p, px, py, *project(u,v,0), c.amber)
@@ -639,12 +658,26 @@ class Dashboard(QWidget):
         p.restore()
         label(p, x, rect.bottom()+31, "●  Returns", c.teal, 13)
         label(p, x+102, rect.bottom()+31, "◎  TI targets", c.amber, 13)
-        if self.mars_session and radar and processed.get("mars_status"):
-            label(p, x+217, rect.bottom()+31, processed["mars_status"], c.amber, 13)
-        elif mars_pose:
-            timing = mars_pose.get("inference_ms")
-            mars_text = (f"●  MARS {timing:.0f} ms" if mars_pose.get("valid") and
-                         timing is not None else "●  MARS invalid")
+        mars_status = None
+        if (self.mars_session and radar and
+                processed.get("mars_session") is self.mars_session):
+            mars_status = processed.get("mars_status")
+        if mars_status:
+            label(p, x+217, rect.bottom()+31, mars_status, c.amber, 13)
+        elif mars_poses:
+            valid_poses = [pose for pose in mars_poses if pose.get("valid")]
+            held_count = sum(bool(pose.get("held")) for pose in valid_poses)
+            timings = [pose["inference_ms"] for pose in valid_poses
+                       if pose.get("inference_ms") is not None]
+            if valid_poses:
+                timing = max(timings) if timings else None
+                mars_text = f"●  MARS {len(valid_poses)}/{len(mars_poses)} poses"
+                if held_count:
+                    mars_text += f" · {held_count} hold"
+                if timing is not None:
+                    mars_text += f" · {timing:.0f} ms"
+            else:
+                mars_text = f"●  MARS 0/{len(mars_poses)} valid"
             label(p, x+217, rect.bottom()+31, mars_text,
-                  c.blue if mars_pose.get("valid") else c.stop, 13)
+                  c.blue if valid_poses else c.stop, 13)
         label(p, rect.right()-186, rect.bottom()+31, "Ground frame   /   1 m grid", c.muted, 13)

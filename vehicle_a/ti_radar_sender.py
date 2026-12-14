@@ -129,6 +129,27 @@ def make_message(session_id, sequence, frame_num, timestamp_s, tracks):
             "association_valid": tracks["association_valid"], "tracks": compact}
 
 
+def select_mars_track_ids(tracks, indexes, max_tracks=2, pinned_track_id=None):
+    """Choose the best-supported live TI tracks for optional pose display."""
+
+    if max_tracks < 1:
+        raise ValueError("max_tracks must be positive")
+    support = {}
+    for value in indexes or ():
+        track_id = int(value)
+        support[track_id] = support.get(track_id, 0) + 1
+    live_ids = [int(track["id"]) for track in tracks]
+    if pinned_track_id is not None:
+        pinned_track_id = int(pinned_track_id)
+        return ([pinned_track_id]
+                if pinned_track_id in live_ids and support.get(pinned_track_id, 0)
+                else [])
+    order = {track_id: position for position, track_id in enumerate(live_ids)}
+    candidates = [track_id for track_id in live_ids if support.get(track_id, 0)]
+    candidates.sort(key=lambda track_id: (-support[track_id], order[track_id]))
+    return candidates[:max_tracks]
+
+
 def read_mount(path):
     mount = None
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -221,11 +242,26 @@ def main():
     parser.add_argument("--no-mars", action="store_true",
                         help="Disable experimental MARS pose overlay")
     parser.add_argument("--mars-model", type=Path, default=DEFAULT_MARS_MODEL)
-    parser.add_argument("--mars-track-id", type=int, default=0)
+    parser.add_argument("--mars-track-id", type=int,
+                        help="Only overlay this TI target ID (default: auto-select)")
+    parser.add_argument("--mars-max-tracks", type=int, default=2,
+                        help="Maximum simultaneous MARS skeletons (default: 2)")
     parser.add_argument("--mars-smooth-window", type=int, default=5)
+    parser.add_argument("--mars-accumulation-frames", type=int, default=3,
+                        help="Point-cloud frames accumulated per pose (default: 3)")
+    parser.add_argument("--mars-hold-seconds", type=float, default=0.30,
+                        help="Hold the last valid pose through short gaps")
+    parser.add_argument("--mars-jump-threshold-m", type=float, default=0.60,
+                        help="Suppress larger single-frame relative joint jumps")
     args = parser.parse_args()
     if args.print_every < 1:
         parser.error("--print-every must be positive")
+    if args.mars_max_tracks < 1:
+        parser.error("--mars-max-tracks must be positive")
+    if args.mars_accumulation_frames < 1:
+        parser.error("--mars-accumulation-frames must be positive")
+    if args.mars_hold_seconds < 0 or args.mars_jump_threshold_m <= 0:
+        parser.error("MARS hold must be nonnegative and jump threshold positive")
 
     if args.no_gui:
         if args.pi_ip == "0.0.0.0":
@@ -265,10 +301,18 @@ def send_radar(args, car, stop, publish=None, send_enabled=None, mars_session=la
     if not args.no_mars:
         try:
             if __package__:
-                from .mars_pose import MarsPoseWorker, pose_matches_association
+                from .mars_pose import MarsPoseWorker
             else:
-                from mars_pose import MarsPoseWorker, pose_matches_association
-            mars_context = MarsPoseWorker(args.mars_model, args.mars_smooth_window, mars_session)
+                from mars_pose import MarsPoseWorker
+            mars_context = MarsPoseWorker(
+                args.mars_model,
+                smooth_window=args.mars_smooth_window,
+                accumulation_frames=args.mars_accumulation_frames,
+                hold_seconds=args.mars_hold_seconds,
+                jump_threshold_m=args.mars_jump_threshold_m,
+                session=mars_session,
+            )
+            print(f"Experimental MARS overlay enabled: {args.mars_model}", flush=True)
         except Exception as exc:
             print(f"MARS overlay disabled: {exc}", flush=True)
 
@@ -306,23 +350,33 @@ def send_radar(args, car, stop, publish=None, send_enabled=None, mars_session=la
             last_frame = now
             processed = processor.process(frame_num, tracks, points, indexes, now)
             token = mars_session()
-            if (token is not None and mars is not None and processed["association_valid"] and
-                    previous_mars_points is not None):
-                mars.submit(processed["association_frame_num"], previous_mars_points,
-                            indexes, args.mars_track_id, token)
+            if token is not None and mars is not None:
+                if (processed["association_valid"] and
+                        previous_mars_points is not None):
+                    track_ids = select_mars_track_ids(
+                        tracks, indexes, args.mars_max_tracks,
+                        args.mars_track_id)
+                    track_centers = {
+                        int(track["id"]): (track["x_m"], track["y_m"], track["z_m"])
+                        for track in tracks if int(track["id"]) in track_ids
+                    }
+                    mars.submit(processed["association_frame_num"],
+                                previous_mars_points, indexes, track_ids,
+                                track_centers, token=token)
+                else:
+                    mars.submit(frame_num, (), (), (), token=token)
             previous_mars_points = points if token is not None else None
             if token is not None and not args.no_mars:
                 processed["mars_session"] = token
                 processed["mars_status"] = mars.status if mars else "MARS unavailable"
             if mars is not None and token is not None:
-                pose = mars.latest(token)
-                if pose_matches_association(
-                        pose, processed["association_frame_num"], indexes,
-                        args.mars_track_id):
+                poses = mars.latest(token)
+                for pose in poses:
                     pose["joints"] = (None if pose["joints"] is None else
                                       [processor.mounted_xyz(*joint)
                                        for joint in pose["joints"]])
-                    processed["mars_pose"] = pose
+                if poses:
+                    processed["mars_poses"] = poses
             sending = send_enabled is None or send_enabled.is_set()
             if sending:
                 message = make_message(session_id, sequence, frame_num,
