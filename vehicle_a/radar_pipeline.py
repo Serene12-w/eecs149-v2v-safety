@@ -317,6 +317,10 @@ class RadarProcessor:
                     del self.states[tid]
                 continue
             age = now-state.last_supported if state.last_supported is not None else float("inf")
+            # Retire absent IDs after a short LOST period, including in UDP snapshots.
+            if now-state.last_seen >= max(5.0, self.coast_duration + 1.0):
+                del self.states[tid]
+                continue
             status = "LOST" if age >= self.coast_duration else "AMBIGUOUS" if tid in ambiguous else "COASTING"
             outputs.append(self._output(state, now, status, 0 if valid else None, None))
         for tid in exited:

@@ -264,6 +264,8 @@ def main():
         parser.error("MARS hold must be nonnegative and jump threshold positive")
 
     if args.no_gui:
+        if args.pi_ip == "0.0.0.0":
+            parser.error("--pi-ip must specify Vehicle B's actual IP address")
         if not (args.cli_port and args.data_port and args.pi_ip) or args.heading_deg is None:
             parser.error("--no-gui requires --cli-port, --data-port, --pi-ip and --heading-deg")
         with PiStatusReceiver(args.local_ip or "0.0.0.0", args.status_port, args.status_timeout,
@@ -277,7 +279,7 @@ def main():
     run_dashboard(args, PiStatusReceiver, send_radar)
 
 
-def send_radar(args, car, stop, publish=None):
+def send_radar(args, car, stop, publish=None, send_enabled=None, mars_session=lambda: True):
     height, azimuth, elevation = read_mount(args.cfg)
     processor = RadarProcessor(
         args.radar_x, args.radar_y, args.heading_deg,
@@ -303,9 +305,13 @@ def send_radar(args, car, stop, publish=None):
             else:
                 from mars_pose import MarsPoseWorker
             mars_context = MarsPoseWorker(
-                args.mars_model, args.mars_smooth_window,
-                args.mars_accumulation_frames, args.mars_hold_seconds,
-                args.mars_jump_threshold_m)
+                args.mars_model,
+                smooth_window=args.mars_smooth_window,
+                accumulation_frames=args.mars_accumulation_frames,
+                hold_seconds=args.mars_hold_seconds,
+                jump_threshold_m=args.mars_jump_threshold_m,
+                session=mars_session,
+            )
             print(f"Experimental MARS overlay enabled: {args.mars_model}", flush=True)
         except Exception as exc:
             print(f"MARS overlay disabled: {exc}", flush=True)
@@ -321,24 +327,30 @@ def send_radar(args, car, stop, publish=None):
         send_cfg(cli, args.cfg, stop)
         if stop.is_set():
             return
-        print(f"Radar started; UDP -> {args.pi_ip}:{args.udp_port}; session={session_id}", flush=True)
+        mode = "enabled" if send_enabled is None or send_enabled.is_set() else "paused"
+        print(f"Radar started; UDP {mode} -> {args.pi_ip}:{args.udp_port}; session={session_id}", flush=True)
         print(f"W origin=B start, +X=B forward, +Y=B left; "
               f"A=({args.radar_x:.2f},{args.radar_y:.2f})m yaw={args.heading_deg:.1f}deg; "
               f"ROI=({args.x_min},{args.x_max},{args.y_min},{args.y_max})m; "
               f"mount=({height},{azimuth},{elevation})", flush=True)
+        last_frame = time.monotonic()
         while not stop.is_set():
             try:
                 frame_num, tracks, points, indexes = parse_frame(read_frame(data, stop))
             except (TimeoutError, ValueError) as exc:
                 if stop.is_set():
                     return
+                if publish is not None and time.monotonic()-last_frame >= max(2., args.max_frame_gap):
+                    raise TimeoutError("No valid radar frames") from exc
                 print(f"Skipped frame: {exc}\n{car.format_status()}", flush=True)
                 continue  # No packet means lost sensor data, not an empty scene.
             if stop.is_set():
                 return
             now = time.monotonic()
+            last_frame = now
             processed = processor.process(frame_num, tracks, points, indexes, now)
-            if mars is not None:
+            token = mars_session()
+            if token is not None and mars is not None:
                 if (processed["association_valid"] and
                         previous_mars_points is not None):
                     track_ids = select_mars_track_ids(
@@ -350,34 +362,39 @@ def send_radar(args, car, stop, publish=None):
                     }
                     mars.submit(processed["association_frame_num"],
                                 previous_mars_points, indexes, track_ids,
-                                track_centers)
+                                track_centers, token=token)
                 else:
-                    mars.submit(frame_num, (), (), ())
-            previous_mars_points = points
-            if mars is not None:
-                poses = mars.latest()
+                    mars.submit(frame_num, (), (), (), token=token)
+            previous_mars_points = points if token is not None else None
+            if token is not None and not args.no_mars:
+                processed["mars_session"] = token
+                processed["mars_status"] = mars.status if mars else "MARS unavailable"
+            if mars is not None and token is not None:
+                poses = mars.latest(token)
                 for pose in poses:
                     pose["joints"] = (None if pose["joints"] is None else
                                       [processor.mounted_xyz(*joint)
                                        for joint in pose["joints"]])
                 if poses:
                     processed["mars_poses"] = poses
-            message = make_message(session_id, sequence, frame_num,
-                                   time.time(), processed)
-            payload = json.dumps(message, allow_nan=False, separators=(",", ":")).encode("utf-8")
-            try:
-                udp.sendto(payload, (args.pi_ip, args.udp_port))
-                sequence += 1
-            except OSError as exc:
-                processed["udp_failed"] = True
-                print(f"Radar UDP send failed: {exc}", flush=True)
+            sending = send_enabled is None or send_enabled.is_set()
+            if sending:
+                message = make_message(session_id, sequence, frame_num,
+                                       time.time(), processed)
+                payload = json.dumps(message, allow_nan=False, separators=(",", ":")).encode("utf-8")
+                try:
+                    udp.sendto(payload, (args.pi_ip, args.udp_port))
+                    sequence += 1
+                except OSError as exc:
+                    processed["udp_failed"] = True
+                    print(f"Radar UDP send failed: {exc}", flush=True)
             if publish is not None:
                 cloud = None if points is None else [
                     (*processor.mounted_xyz(*point[:3]), point[-1]) for point in points]
                 targets = [(t["id"], *processor.mounted_xyz(t["x_m"], t["y_m"], t["z_m"]))
                            for t in tracks]
                 publish((now, frame_num, cloud, targets, processed, height))
-            if not processed.get("udp_failed") and sequence % args.print_every == 0:
+            if sending and not processed.get("udp_failed") and sequence % args.print_every == 0:
                 print(format_status(sequence, frame_num, processed, len(payload)) +
                       "\n" + car.format_status(), flush=True)
 

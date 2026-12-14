@@ -19,7 +19,7 @@ class DashboardTests(unittest.TestCase):
     def test_blank_fields_and_zero_heading(self):
         from vehicle_a.dashboard import connection
         self.assertEqual(connection({"cli_port": "  ", "heading_deg": ""}),
-                         dict(cli_port="COM3", data_port="COM4", pi_ip="172.20.10.2",
+                         dict(cli_port="COM3", data_port="COM4", pi_ip="0.0.0.0",
                               local_ip="0.0.0.0", heading_deg=122.))
         self.assertEqual(connection({"heading_deg": 0})["heading_deg"], 0.)
         for values in ({"data_port": "com3"}, {"pi_ip": "bad"}, {"heading_deg": "nan"}):

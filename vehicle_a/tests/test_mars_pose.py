@@ -3,7 +3,8 @@ import unittest
 import numpy as np
 
 from vehicle_a.mars_pose import (
-    MarsFeatureAdapter, MarsPoseProcessor, prediction_to_joints, validate_pose
+    MarsFeatureAdapter, MarsPoseProcessor, pose_matches_association,
+    prediction_to_joints, validate_pose
 )
 
 
@@ -126,6 +127,21 @@ class MarsPoseTests(unittest.TestCase):
         self.assertTrue(second["valid"])
         self.assertTrue(second["held"])
         self.assertTrue(np.allclose(second["joints"], first["joints"]))
+
+    def test_missing_support_clears_old_pose_smoothing_history(self):
+        model = FakeModel(np.ones(57, dtype=np.float32))
+        processor = MarsPoseProcessor(model, smooth_window=5)
+        points = [(0, 1, 0, 0, 20)]*10
+        processor.process(7, points, [0]*10)
+        processor.process(8, points[:3], [0]*3)
+        result = processor.process(9, points, [0]*10)
+        self.assertTrue(np.allclose(result["joints"], 1.0))
+
+    def test_pose_requires_recent_frame_and_minimum_track_support(self):
+        pose = {"frame_num": 0xFFFFFFFF}
+        self.assertTrue(pose_matches_association(pose, 1, [0]*10, 0))
+        self.assertFalse(pose_matches_association(pose, 3, [0]*10, 0))
+        self.assertFalse(pose_matches_association(pose, 1, [0]*3, 0))
 
 
 if __name__ == "__main__":

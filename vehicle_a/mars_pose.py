@@ -89,6 +89,20 @@ class MarsFeatureAdapter:
         return self.pack(self.select(point_cloud, track_indexes, track_id))
 
 
+def pose_matches_association(pose, frame_num, track_indexes, track_id=0,
+                             min_points=10, max_frame_lag=2):
+    """Only display a pose backed by enough points from a recent associated frame."""
+    if pose is None or frame_num is None or track_indexes is None:
+        return False
+    try:
+        lag = (int(frame_num) - int(pose["frame_num"])) & 0xFFFFFFFF
+        indexes = np.asarray(track_indexes).reshape(-1)
+        support = int(np.count_nonzero(indexes.astype(np.int64) == int(track_id)))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return 0 <= lag <= max_frame_lag and support >= min_points
+
+
 def prediction_to_joints(prediction):
     prediction = np.asarray(prediction, dtype=np.float32).reshape(-1)
     if prediction.size != 57:
@@ -313,18 +327,19 @@ class MarsPoseWorker:
     """Background latest-frame worker; old queued frames are dropped."""
 
     def __init__(self, model_path, smooth_window=5, accumulation_frames=3,
-                 hold_seconds=0.30, jump_threshold_m=0.60):
-        from tensorflow.keras.models import load_model
-
-        model = load_model(str(Path(model_path)), compile=False)
-        self.processor = MarsPoseProcessor(
-            model, smooth_window=smooth_window,
-            accumulation_frames=accumulation_frames,
-            hold_seconds=hold_seconds,
-            jump_threshold_m=jump_threshold_m)
+                 hold_seconds=0.30, jump_threshold_m=0.60,
+                 session=lambda: True):
+        self.model_path = model_path
+        self.smooth_window = smooth_window
+        self.accumulation_frames = accumulation_frames
+        self.hold_seconds = hold_seconds
+        self.jump_threshold_m = jump_threshold_m
+        self.session = session
+        self.status = "Waiting for points"
         self.queue = Queue(maxsize=1)
         self.lock = threading.Lock()
         self.results = []
+        self.result_session = None
         self.active_ids = ()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, name="mars-pose", daemon=True)
@@ -337,7 +352,7 @@ class MarsPoseWorker:
         self.close()
 
     def submit(self, frame_num, point_cloud, track_indexes, track_ids=(0,),
-               track_centers=None):
+               track_centers=None, token=True):
         if isinstance(track_ids, (int, np.integer)):
             track_ids = (int(track_ids),)
         track_ids = tuple(dict.fromkeys(int(track_id) for track_id in track_ids))
@@ -345,19 +360,22 @@ class MarsPoseWorker:
             self.active_ids = track_ids
             if not track_ids:
                 self.results = []
+                self.result_session = token
         centers = dict(track_centers or {})
         item = (frame_num, point_cloud, track_indexes, track_ids, centers)
         try:
-            self.queue.put_nowait(item)
+            self.queue.put_nowait((token, item))
         except Full:
             try:
                 self.queue.get_nowait()
             except Empty:
                 pass
-            self.queue.put_nowait(item)
+            self.queue.put_nowait((token, item))
 
-    def latest(self):
+    def latest(self, token=True):
         with self.lock:
+            if self.result_session is not token:
+                return []
             copied = []
             for source in self.results:
                 result = dict(source)
@@ -371,20 +389,51 @@ class MarsPoseWorker:
         self.thread.join(timeout=2.0)
 
     def _run(self):
+        processor = None
+        previous = None
         while not self.stop.is_set():
             try:
-                item = self.queue.get(timeout=0.1)
+                token, item = self.queue.get(timeout=0.1)
             except Empty:
                 continue
+            if token is not self.session():
+                continue
+            if processor is None:
+                if previous is token:
+                    continue
+                self.status = "MARS loading"
+                try:
+                    from tensorflow.keras.models import load_model
+                    model = load_model(str(Path(self.model_path)), compile=False)
+                    processor = MarsPoseProcessor(
+                        model,
+                        smooth_window=self.smooth_window,
+                        accumulation_frames=self.accumulation_frames,
+                        hold_seconds=self.hold_seconds,
+                        jump_threshold_m=self.jump_threshold_m,
+                    )
+                    self.status = None
+                except Exception as exc:
+                    previous = token
+                    self.status = "MARS unavailable"
+                    print(f"MARS overlay disabled: {exc}", flush=True)
+                continue  # The input queued before model loading is stale.
+            if token is not previous:
+                processor.histories.clear()
+                processor.point_histories.clear()
+                processor.pose_states.clear()
+                previous = token
             try:
                 frame_num, cloud, indexes, track_ids, centers = item
-                results = self.processor.process_many(
+                results = processor.process_many(
                     frame_num, cloud, indexes, track_ids, centers)
             except Exception as exc:  # Visualization failure cannot stop radar.
                 frame_num, _, _, track_ids, _ = item
-                results = [self.processor._invalid(
+                results = [processor._invalid(
                     frame_num, track_id, f"inference error: {exc}")
                     for track_id in track_ids]
+            if token is not self.session():
+                continue
             with self.lock:
                 # An in-flight batch may complete after a person disappeared.
                 # Keep useful one-frame-old results for still-active IDs, but
@@ -392,3 +441,4 @@ class MarsPoseWorker:
                 active = set(self.active_ids)
                 self.results = [result for result in results
                                 if result["track_id"] in active]
+                self.result_session = token
