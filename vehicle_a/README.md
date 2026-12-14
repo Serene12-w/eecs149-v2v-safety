@@ -83,7 +83,7 @@ in the [Vehicle B instructions](../vehicle_b/README.md#run).
 From the `eecs149-v2v-safety` project root:
 
 ```powershell
-python -m pip install pyserial PySide6 numpy tensorflow
+python -m pip install pyserial PySide6 numpy tensorflow "matplotlib>=3.5"
 python -m serial.tools.list_ports
 python vehicle_a/ti_radar_sender.py
 ```
@@ -133,6 +133,40 @@ the radar. Command-line values override saved fields for that run.
 
 Close the window or press Ctrl+C to stop. For terminal-only operation without
 PySide6 or saved settings, pass `--no-gui` and all four connection arguments.
+
+### Record an experiment on A
+
+Install `matplotlib>=3.5` in the dashboard Python environment. Set the Pi IP and
+radar calibration first. Select **Record** in Site map, then **Send to B**
+when ready. B can start later. Check that the **B** packet count increases.
+**Pause UDP** and radar retries do not end a recording. **Stop & Save** ends
+logging only and leaves sending unchanged. Closing the window (including Save
+in Settings) also finishes the run. Wait for **Saved** before opening the PNG.
+Hover over Record or check the terminal for the output directory.
+
+Each run creates `vehicle_a/experiments/<timestamp>/`. Times are seconds from
+Record on A's high-resolution clock, including the period before sending.
+
+- `events.csv` records recording boundaries and UDP toggles.
+- `vehicle.csv` contains one row per accepted B packet, including world pose,
+  measured and commanded forward velocity (m/s), state, risk, reason, age,
+  sequence numbers and the complete status JSON. Check for stale controllers,
+  invalid poses and gaps in relay sequence numbers. A cannot recover lost UDP
+  packets or measure the exact physical brake time from reception timestamps.
+- `tracks.csv` contains one row per processed track with world coordinates (m),
+  velocity (m/s), tracking state, position source and whether A sent the frame.
+- `clouds.jsonl` has one entry per processed radar frame, even with no tracks or
+  MARS off. Points are decoded sensor-local `[x_m, y_m, z_m, doppler_mps, snr_db]`.
+  `null` means no cloud TLV and `[]` means zero points. Use session, sensor epoch
+  and frame number together. Indexes refer to the **previous** cloud when
+  `association_frame` is present. Mount values are radar world X/Y, heading,
+  height, azimuth tilt and elevation tilt (meters and degrees).
+- `response.png` plots pedestrian Y, risk, speed and control. The shaded band
+  is the Y extent only. Zone entry uses the first observed or weak outside-to-inside
+  transition for the same track in 1.50 < X < 2.40 m and |Y| < 0.75 m.
+  This marks geometric entry, not walking onset. Pedestrian STOP marks the first
+  live STOP reported for a pedestrian reason. Startup timeouts and goal stops
+  are excluded from that marker. Missing events are marked unobserved.
 
 ### Ubuntu radar computer
 

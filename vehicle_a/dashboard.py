@@ -17,6 +17,12 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFormLay
                                QLabel, QLineEdit, QMessageBox, QPushButton, QWidget)
 
 
+if __package__:
+    from .recording import Recorder
+else:
+    from recording import Recorder
+
+
 SETTINGS = Path(__file__).with_name("config") / "connection.local.json"
 DEFAULTS = dict(cli_port="COM3", data_port="COM4", pi_ip="0.0.0.0",
                 local_ip="0.0.0.0", heading_deg=122.0)
@@ -128,6 +134,9 @@ def run_dashboard(args, receiver, sender):
                 window.timer.stop()
                 window.stop_radar.set()
                 window.worker.join()
+                window.recorder.stop()
+                if window.recorder.worker:
+                    window.recorder.worker.join()
         colors = window.colors
         values = window.next_config
         window.deleteLater()
@@ -240,6 +249,12 @@ class Dashboard(QWidget):
         self.day.toggled.connect(self.switch_theme)
         self.settings = QPushButton("Settings", self)
         self.settings.clicked.connect(self.change_settings)
+        self.recorder = Recorder()
+        self.car.on_status = self.recorder.put
+        self.record_root = Path(__file__).with_name("experiments")
+        self.record_button = QPushButton("Record", self)
+        self.record_button.setToolTip("Record radar and B telemetry, including while UDP is paused")
+        self.record_button.clicked.connect(self.toggle_recording)
         self.send_enabled = threading.Event()
         self.send_button = QPushButton("Send to B", self)
         self.send_button.setCheckable(True)
@@ -283,7 +298,7 @@ class Dashboard(QWidget):
         def acquire():
             try:
                 sender(self.args, self.car, self.stop_radar, publish, self.send_enabled,
-                       mars_session=lambda: self.mars_session)
+                       mars_session=lambda: self.mars_session, record=self.recorder.put)
             except Exception as exc:
                 if not self.stop_radar.is_set():
                     self.radar_error = str(exc) or type(exc).__name__
@@ -301,7 +316,34 @@ class Dashboard(QWidget):
         self.radar_error = None
         self.reset_view()
 
+    def toggle_recording(self):
+        if self.recorder.active:
+            self.recorder.stop()
+            self.record_button.setText("Saving...")
+            self.record_button.setEnabled(False)
+            return
+        if self.recorder.worker:
+            return
+        try:
+            self.recorder.start(self.record_root, self.send_enabled.is_set())
+        except OSError as exc:
+            QMessageBox.warning(self, "Cannot record", str(exc))
+            return
+        self.record_button.setText("Stop && Save")
+        self.record_button.setToolTip(str(self.recorder.folder))
+
+    def closeEvent(self, event):
+        self.recorder.stop()
+        super().closeEvent(event)
+
     def tick(self):
+        rec = self.recorder
+        if rec.worker and not rec.worker.is_alive():
+            rec.worker = None
+            self.record_button.setText("Record")
+            self.record_button.setEnabled(True)
+            if rec.error:
+                QMessageBox.warning(self, "Recording incomplete", f"{rec.folder}\\n{rec.error}")
         now = time.monotonic()
         if self.worker and not self.worker.is_alive():
             self.send_button.setChecked(False)
@@ -323,6 +365,7 @@ class Dashboard(QWidget):
         self.update()
 
     def toggle_sending(self, enabled):
+        self.recorder.put("event", time.perf_counter(), "SEND_ON" if enabled else "SEND_OFF")
         if enabled:
             self.send_enabled.set()
         else:
@@ -348,6 +391,7 @@ class Dashboard(QWidget):
         self.day.setGeometry(self.width()-271, y, 59, 38)
         self.night.setGeometry(self.width()-209, y, 68, 38)
         self.settings.setGeometry(self.width()-130, y, 106, 38)
+        self.record_button.setGeometry(round(152*self.scale), round(108*self.scale)-18, 128, 36)
         self.send_button.setGeometry(self.width()-round(46*self.scale)-116,
                                      round(108*self.scale)-18, 116, 36)
         self.refresh.setGeometry(self.width()-round(46*self.scale)-140,
@@ -394,7 +438,13 @@ class Dashboard(QWidget):
     def draw_map(self, p, right, bottom, pose, radar, endpoint):
         c = self.colors
         a = self.args
-        label(p, right-172, 114, "+X ↑    +Y ←    Meters", c.muted, 14)
+        rec = self.recorder
+        if rec.active:
+            label(p, right-185, 114, f"REC  {time.perf_counter()-rec.start_time:.1f}s   B: {rec.vehicles}", c.stop, 14, True)
+        elif rec.folder and self.record_button.isEnabled():
+            label(p, right-186, 114, "Save failed" if rec.error else f"Saved   B: {rec.vehicles}", c.stop if rec.error else c.normal, 14, True)
+        else:
+            label(p, right-172, 114, "+X ↑    +Y ←    Meters", c.muted, 14)
         rect = QRectF(40, 136, right-56, bottom-244)
         xmin, xmax = min(0, a.x_min, a.radar_x), max(0, a.x_max, a.radar_x)
         ymin, ymax = min(0, a.y_min, a.radar_y), max(0, a.y_max, a.radar_y)

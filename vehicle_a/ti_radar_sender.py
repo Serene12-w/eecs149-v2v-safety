@@ -279,7 +279,7 @@ def main():
     run_dashboard(args, PiStatusReceiver, send_radar)
 
 
-def send_radar(args, car, stop, publish=None, send_enabled=None, mars_session=lambda: True):
+def send_radar(args, car, stop, publish=None, send_enabled=None, mars_session=lambda: True, record=None):
     height, azimuth, elevation = read_mount(args.cfg)
     processor = RadarProcessor(
         args.radar_x, args.radar_y, args.heading_deg,
@@ -347,6 +347,7 @@ def send_radar(args, car, stop, publish=None, send_enabled=None, mars_session=la
             if stop.is_set():
                 return
             now = time.monotonic()
+            capture_time = time.perf_counter()
             last_frame = now
             processed = processor.process(frame_num, tracks, points, indexes, now)
             token = mars_session()
@@ -388,6 +389,12 @@ def send_radar(args, car, stop, publish=None, send_enabled=None, mars_session=la
                 except OSError as exc:
                     processed["udp_failed"] = True
                     print(f"Radar UDP send failed: {exc}", flush=True)
+            if record is not None:
+                record("radar", capture_time, dict(session_id=session_id, frame=frame_num,
+                    sensor_epoch=processed["sensor_epoch"], sent=sending and not processed.get("udp_failed", False),
+                    association_frame=processed["association_frame_num"], indexes=indexes,
+                    mount=[args.radar_x, args.radar_y, args.heading_deg, height, azimuth, elevation],
+                    points=points, tracks=processed["tracks"]))
             if publish is not None:
                 cloud = None if points is None else [
                     (*processor.mounted_xyz(*point[:3]), point[-1]) for point in points]
