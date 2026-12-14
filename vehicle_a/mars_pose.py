@@ -38,11 +38,13 @@ class MarsFeatureAdapter:
         self.min_points = int(min_points)
         self.max_points = int(max_points)
 
-    def convert(self, point_cloud, track_indexes, track_id=0):
+    def select(self, point_cloud, track_indexes, track_id=0):
+        """Return finite five-channel points associated with one TI track."""
+
         points = np.asarray(point_cloud, dtype=np.float32)
         indexes = np.asarray(track_indexes).reshape(-1)
         if points.size == 0 or indexes.size == 0:
-            return None
+            return np.empty((0, 5), dtype=np.float32)
         if points.ndim != 2 or points.shape[1] not in (4, 5):
             raise ValueError("Radar points must be [x,y,z,snr] or [x,y,z,doppler,snr]")
 
@@ -51,13 +53,24 @@ class MarsFeatureAdapter:
         indexes = indexes[:count]
         points = points[indexes.astype(np.int64) == int(track_id)]
         points = points[np.all(np.isfinite(points), axis=1)]
-        if len(points) < self.min_points:
-            return None
 
         # Older tests/replays may omit per-point Doppler.  Keep compatibility,
         # but live TLV 1020 decoding supplies the preferred five channels.
         if points.shape[1] == 4:
             points = np.column_stack((points[:, :3], np.zeros(len(points)), points[:, 3]))
+        return points[:, :5].astype(np.float32, copy=False)
+
+    def pack(self, points):
+        """Normalize and pack already-associated points into MARS shape."""
+
+        points = np.asarray(points, dtype=np.float32)
+        if points.size == 0:
+            return None
+        if points.ndim != 2 or points.shape[1] != 5:
+            raise ValueError("Associated radar points must have five channels")
+        points = points[np.all(np.isfinite(points), axis=1)]
+        if len(points) < self.min_points:
+            return None
 
         frame = points[:, :5].copy()
         frame[:, 4] = (
@@ -71,6 +84,9 @@ class MarsFeatureAdapter:
         padded = np.zeros((self.max_points, 5), dtype=np.float32)
         padded[:len(frame)] = frame
         return padded.reshape(8, 8, 5)
+
+    def convert(self, point_cloud, track_indexes, track_id=0):
+        return self.pack(self.select(point_cloud, track_indexes, track_id))
 
 
 def prediction_to_joints(prediction):
@@ -98,39 +114,125 @@ def validate_pose(joints):
 class MarsPoseProcessor:
     """Synchronous processor separated from the worker for unit testing."""
 
-    def __init__(self, model, smooth_window=5, adapter=None):
-        if smooth_window < 1:
-            raise ValueError("smooth_window must be positive")
+    def __init__(self, model, smooth_window=5, adapter=None,
+                 accumulation_frames=3, hold_seconds=0.30,
+                 jump_threshold_m=0.60):
+        if smooth_window < 1 or accumulation_frames < 1:
+            raise ValueError("smoothing and accumulation windows must be positive")
+        if hold_seconds < 0 or jump_threshold_m <= 0:
+            raise ValueError("hold time must be nonnegative and jump threshold positive")
         self.model = model
         self.adapter = adapter or MarsFeatureAdapter()
         self.smooth_window = int(smooth_window)
+        self.accumulation_frames = int(accumulation_frames)
+        self.hold_seconds = float(hold_seconds)
+        self.jump_threshold_m = float(jump_threshold_m)
         # Each TI track needs an independent temporal filter.  Sharing one
         # history would blend two people's joints whenever both are visible.
         self.histories = {}
+        self.point_histories = {}
+        self.pose_states = {}
 
     @staticmethod
     def _invalid(frame_num, track_id, reason):
         return {"frame_num": frame_num, "track_id": int(track_id),
                 "valid": False, "reason": reason, "joints": None,
-                "inference_ms": None, "completed_at": time.monotonic()}
+                "held": False, "inference_ms": None,
+                "completed_at": time.monotonic()}
 
-    def process_many(self, frame_num, point_cloud, track_indexes, track_ids):
+    @staticmethod
+    def _center(track_centers, track_id):
+        value = track_centers.get(track_id)
+        if value is None:
+            return None
+        center = np.asarray(value, dtype=np.float32).reshape(-1)
+        if center.size < 3 or not np.all(np.isfinite(center[:3])):
+            return None
+        return center[:3]
+
+    def _feature(self, frame_num, point_cloud, track_indexes, track_id, center):
+        current = self.adapter.select(point_cloud, track_indexes, track_id)
+        if not len(current):
+            return None
+        history = self.point_histories.setdefault(
+            track_id, deque(maxlen=self.accumulation_frames))
+        if history and frame_num <= history[-1][0]:
+            history.clear()
+        history.append((frame_num, current.copy(),
+                        None if center is None else center.copy()))
+
+        aligned = []
+        for old_frame, old_points, old_center in reversed(history):
+            if not 0 <= frame_num-old_frame < self.accumulation_frames:
+                continue
+            points = old_points.copy()
+            if center is not None and old_center is not None:
+                # Motion-compensate historical returns before accumulation.
+                points[:, :3] += center-old_center
+            aligned.append(points)
+        return self.adapter.pack(np.concatenate(aligned)) if aligned else None
+
+    @staticmethod
+    def _anchor(joints, center):
+        joints = np.asarray(joints, dtype=np.float32).copy()
+        if center is not None:
+            # TI tracking is more reliable for global horizontal position;
+            # MARS remains responsible for the relative body shape and height.
+            joints[:, :2] += center[:2]-joints[0, :2]
+        return joints
+
+    @staticmethod
+    def _move_state_to_center(state, center):
+        joints = state["joints"].copy()
+        old_center = state.get("center")
+        if center is not None and old_center is not None:
+            joints[:, :2] += center[:2]-old_center[:2]
+        return joints
+
+    def _held_or_invalid(self, frame_num, track_id, reason, center,
+                         inference_ms=None):
+        now = time.monotonic()
+        state = self.pose_states.get(track_id)
+        if state is not None and now-state["accepted_at"] <= self.hold_seconds:
+            return {"frame_num": frame_num, "track_id": track_id,
+                    "valid": True, "reason": reason,
+                    "joints": self._move_state_to_center(state, center),
+                    "held": True, "inference_ms": inference_ms,
+                    "completed_at": now}
+        result = self._invalid(frame_num, track_id, reason)
+        result["inference_ms"] = inference_ms
+        return result
+
+    def process_many(self, frame_num, point_cloud, track_indexes, track_ids,
+                     track_centers=None):
         """Run one batched prediction for the requested TI track IDs."""
 
         track_ids = list(dict.fromkeys(int(track_id) for track_id in track_ids))
+        track_centers = track_centers or {}
         active = set(track_ids)
         self.histories = {track_id: history
                           for track_id, history in self.histories.items()
                           if track_id in active}
+        self.point_histories = {track_id: history
+                                for track_id, history in self.point_histories.items()
+                                if track_id in active}
+        self.pose_states = {track_id: state
+                            for track_id, state in self.pose_states.items()
+                            if track_id in active}
 
         results = {}
         features = []
         feature_ids = []
+        centers = {}
         for track_id in track_ids:
-            feature = self.adapter.convert(point_cloud, track_indexes, track_id)
+            center = self._center(track_centers, track_id)
+            centers[track_id] = center
+            feature = self._feature(
+                frame_num, point_cloud, track_indexes, track_id, center)
             if feature is None:
-                results[track_id] = self._invalid(
-                    frame_num, track_id, "insufficient associated points")
+                results[track_id] = self._held_or_invalid(
+                    frame_num, track_id, "holding after insufficient associated points",
+                    center)
             else:
                 features.append(feature)
                 feature_ids.append(track_id)
@@ -155,13 +257,43 @@ class MarsPoseProcessor:
                 history.append(prediction)
                 joints = prediction_to_joints(
                     np.median(np.stack(history), axis=0))
+                joints = self._anchor(joints, centers[track_id])
                 valid, reason = validate_pose(joints)
+                if not valid:
+                    results[track_id] = self._held_or_invalid(
+                        frame_num, track_id, f"holding after {reason}",
+                        centers[track_id], inference_ms)
+                    continue
+
+                state = self.pose_states.get(track_id)
+                if state is not None:
+                    previous = self._move_state_to_center(
+                        state, centers[track_id])
+                    current_relative = joints-joints[0]
+                    previous_relative = previous-previous[0]
+                    jump = float(np.max(np.linalg.norm(
+                        current_relative-previous_relative, axis=1)))
+                    if (jump > self.jump_threshold_m and
+                            completed_at-state["accepted_at"] <= self.hold_seconds):
+                        results[track_id] = self._held_or_invalid(
+                            frame_num, track_id,
+                            f"holding after {jump:.2f} m joint jump",
+                            centers[track_id], inference_ms)
+                        continue
+
+                self.pose_states[track_id] = {
+                    "joints": joints.copy(),
+                    "center": (None if centers[track_id] is None
+                               else centers[track_id].copy()),
+                    "accepted_at": completed_at,
+                }
                 results[track_id] = {
                     "frame_num": frame_num,
                     "track_id": track_id,
                     "valid": valid,
                     "reason": reason,
                     "joints": joints,
+                    "held": False,
                     # This is the latency of the shared batch, not a sum of
                     # two independent model calls.
                     "inference_ms": inference_ms,
@@ -170,19 +302,26 @@ class MarsPoseProcessor:
 
         return [results[track_id] for track_id in track_ids]
 
-    def process(self, frame_num, point_cloud, track_indexes, track_id=0):
+    def process(self, frame_num, point_cloud, track_indexes, track_id=0,
+                track_center=None):
+        centers = {} if track_center is None else {int(track_id): track_center}
         return self.process_many(
-            frame_num, point_cloud, track_indexes, [track_id])[0]
+            frame_num, point_cloud, track_indexes, [track_id], centers)[0]
 
 
 class MarsPoseWorker:
     """Background latest-frame worker; old queued frames are dropped."""
 
-    def __init__(self, model_path, smooth_window=5):
+    def __init__(self, model_path, smooth_window=5, accumulation_frames=3,
+                 hold_seconds=0.30, jump_threshold_m=0.60):
         from tensorflow.keras.models import load_model
 
         model = load_model(str(Path(model_path)), compile=False)
-        self.processor = MarsPoseProcessor(model, smooth_window=smooth_window)
+        self.processor = MarsPoseProcessor(
+            model, smooth_window=smooth_window,
+            accumulation_frames=accumulation_frames,
+            hold_seconds=hold_seconds,
+            jump_threshold_m=jump_threshold_m)
         self.queue = Queue(maxsize=1)
         self.lock = threading.Lock()
         self.results = []
@@ -197,7 +336,8 @@ class MarsPoseWorker:
     def __exit__(self, *_):
         self.close()
 
-    def submit(self, frame_num, point_cloud, track_indexes, track_ids=(0,)):
+    def submit(self, frame_num, point_cloud, track_indexes, track_ids=(0,),
+               track_centers=None):
         if isinstance(track_ids, (int, np.integer)):
             track_ids = (int(track_ids),)
         track_ids = tuple(dict.fromkeys(int(track_id) for track_id in track_ids))
@@ -205,7 +345,8 @@ class MarsPoseWorker:
             self.active_ids = track_ids
             if not track_ids:
                 self.results = []
-        item = (frame_num, point_cloud, track_indexes, track_ids)
+        centers = dict(track_centers or {})
+        item = (frame_num, point_cloud, track_indexes, track_ids, centers)
         try:
             self.queue.put_nowait(item)
         except Full:
@@ -236,11 +377,11 @@ class MarsPoseWorker:
             except Empty:
                 continue
             try:
-                frame_num, cloud, indexes, track_ids = item
+                frame_num, cloud, indexes, track_ids, centers = item
                 results = self.processor.process_many(
-                    frame_num, cloud, indexes, track_ids)
+                    frame_num, cloud, indexes, track_ids, centers)
             except Exception as exc:  # Visualization failure cannot stop radar.
-                frame_num, _, _, track_ids = item
+                frame_num, _, _, track_ids, _ = item
                 results = [self.processor._invalid(
                     frame_num, track_id, f"inference error: {exc}")
                     for track_id in track_ids]

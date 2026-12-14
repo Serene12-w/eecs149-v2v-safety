@@ -26,6 +26,14 @@ class TrackAwareFakeModel:
         return outputs
 
 
+class SequenceFakeModel:
+    def __init__(self, outputs):
+        self.outputs = [np.asarray(output, dtype=np.float32) for output in outputs]
+
+    def predict(self, features, verbose=0):
+        return self.outputs.pop(0)[None, :]
+
+
 class MarsPoseTests(unittest.TestCase):
     def test_adapter_keeps_xyz_doppler_and_normalizes_snr(self):
         points = [(i/100, 1.0, 0.0, 0.25, 40.0) for i in range(12)]
@@ -72,6 +80,52 @@ class MarsPoseTests(unittest.TestCase):
         self.assertEqual([result["track_id"] for result in results], [0, 2])
         self.assertAlmostEqual(float(results[0]["joints"][0, 0]), 0.1)
         self.assertAlmostEqual(float(results[1]["joints"][0, 0]), 0.8)
+
+    def test_sparse_consecutive_clouds_are_accumulated(self):
+        model = FakeModel(np.zeros(57, dtype=np.float32))
+        processor = MarsPoseProcessor(model, accumulation_frames=3)
+        first = processor.process(10, [(0, 1, 0, 0, 20)]*6, [0]*6)
+        second = processor.process(11, [(0.1, 1, 0, 0, 20)]*6, [0]*6)
+        self.assertFalse(first["valid"])
+        self.assertTrue(second["valid"])
+        self.assertEqual(model.last_shape, (1, 8, 8, 5))
+
+    def test_pose_is_anchored_to_ti_horizontal_track_center(self):
+        model = FakeModel(np.zeros(57, dtype=np.float32))
+        processor = MarsPoseProcessor(model)
+        result = processor.process(
+            12, [(0, 1, 0, 0, 20)]*10, [0]*10,
+            track_center=(0.8, 2.0, 1.0))
+        self.assertAlmostEqual(float(result["joints"][0, 0]), 0.8)
+        self.assertAlmostEqual(float(result["joints"][0, 1]), 2.0)
+
+    def test_short_point_gap_holds_last_valid_pose(self):
+        model = FakeModel(np.zeros(57, dtype=np.float32))
+        processor = MarsPoseProcessor(model, hold_seconds=0.30)
+        accepted = processor.process(
+            13, [(0, 1, 0, 0, 20)]*10, [0]*10,
+            track_center=(0.5, 1.0, 1.0))
+        held = processor.process(
+            14, [], [], track_center=(0.6, 1.0, 1.0))
+        self.assertTrue(accepted["valid"])
+        self.assertTrue(held["valid"])
+        self.assertTrue(held["held"])
+        self.assertAlmostEqual(float(held["joints"][0, 0]), 0.6)
+
+    def test_single_large_relative_joint_jump_is_held(self):
+        normal = np.zeros(57, dtype=np.float32)
+        jumped = normal.copy()
+        jumped[3] = 0.8
+        model = SequenceFakeModel([normal, jumped])
+        processor = MarsPoseProcessor(
+            model, smooth_window=1, jump_threshold_m=0.60,
+            hold_seconds=0.30)
+        first = processor.process(15, [(0, 1, 0, 0, 20)]*10, [0]*10)
+        second = processor.process(16, [(0, 1, 0, 0, 20)]*10, [0]*10)
+        self.assertFalse(first["held"])
+        self.assertTrue(second["valid"])
+        self.assertTrue(second["held"])
+        self.assertTrue(np.allclose(second["joints"], first["joints"]))
 
 
 if __name__ == "__main__":

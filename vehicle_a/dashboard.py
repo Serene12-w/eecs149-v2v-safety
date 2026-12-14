@@ -556,8 +556,10 @@ class Dashboard(QWidget):
                 px, py = screen(*coords)
                 box(p, px-3, py-3, 6, 6, pose_color, c.text, 3)
             anchor_x, anchor_y = screen(*pose_xy[18])
+            state = " HOLD" if pose.get("held") else ""
             label(p, anchor_x+8, anchor_y-8,
-                  f"MARS #{pose.get('track_id', '?')}", pose_color, 12, True)
+                  f"MARS #{pose.get('track_id', '?')}{state}",
+                  pose_color, 12, True)
         for coords, (tid, u, v, _) in zip(centers, targets):
             px, py = screen(*coords)
             line(p, px, py, *project(u,v,0), c.amber)
@@ -574,11 +576,14 @@ class Dashboard(QWidget):
         label(p, x+102, rect.bottom()+31, "◎  TI targets", c.amber, 13)
         if mars_poses:
             valid_poses = [pose for pose in mars_poses if pose.get("valid")]
+            held_count = sum(bool(pose.get("held")) for pose in valid_poses)
             timings = [pose["inference_ms"] for pose in valid_poses
                        if pose.get("inference_ms") is not None]
             if valid_poses:
                 timing = max(timings) if timings else None
                 mars_text = f"●  MARS {len(valid_poses)}/{len(mars_poses)} poses"
+                if held_count:
+                    mars_text += f" · {held_count} hold"
                 if timing is not None:
                     mars_text += f" · {timing:.0f} ms"
             else:

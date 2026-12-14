@@ -26,8 +26,11 @@ and drives toward the crossing.
 - The bridge, safety FSM and Kobuki ROS nodes live in [`../vehicle_b`](../vehicle_b/README.md).
 - When enabled, an experimental MARS worker keeps only the latest associated
   point cloud, batches up to two live TI tracks, and overlays a separately
-  smoothed 19-joint pose for each person in the dashboard's 3D panel.  The
-  poses are visualization-only and are never included in Vehicle B's UDP message.
+  smoothed 19-joint pose for each person in the dashboard's 3D panel.  It can
+  accumulate three motion-compensated clouds, anchors each pose horizontally
+  to the TI target, and briefly holds the last valid pose across sparse or
+  implausible frames.  The poses are visualization-only and are never included
+  in Vehicle B's UDP message.
 
 ## Coordinates and calibration
 
@@ -164,6 +167,12 @@ The sender expects positive yaw from world +X toward +Y.
 - `--mars-track-id`: optionally pin the overlay to one target ID instead of
   automatically choosing the two tracks with the most associated points.
 - `--mars-smooth-window`: median pose window (default: 5 frames).
+- `--mars-accumulation-frames`: associated point-cloud frames combined after
+  TI-center motion compensation (default: 3).
+- `--mars-hold-seconds`: maximum time to retain a valid pose through sparse,
+  invalid, or abruptly flipped predictions (default: 0.30 s).
+- `--mars-jump-threshold-m`: maximum accepted one-frame relative joint change
+  before the previous pose is held (default: 0.60 m).
 
 Press Ctrl+C to stop the sender.
 Stop old status receivers before starting this sender (they share port 5006).

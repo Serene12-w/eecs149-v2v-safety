@@ -247,11 +247,21 @@ def main():
     parser.add_argument("--mars-max-tracks", type=int, default=2,
                         help="Maximum simultaneous MARS skeletons (default: 2)")
     parser.add_argument("--mars-smooth-window", type=int, default=5)
+    parser.add_argument("--mars-accumulation-frames", type=int, default=3,
+                        help="Point-cloud frames accumulated per pose (default: 3)")
+    parser.add_argument("--mars-hold-seconds", type=float, default=0.30,
+                        help="Hold the last valid pose through short gaps")
+    parser.add_argument("--mars-jump-threshold-m", type=float, default=0.60,
+                        help="Suppress larger single-frame relative joint jumps")
     args = parser.parse_args()
     if args.print_every < 1:
         parser.error("--print-every must be positive")
     if args.mars_max_tracks < 1:
         parser.error("--mars-max-tracks must be positive")
+    if args.mars_accumulation_frames < 1:
+        parser.error("--mars-accumulation-frames must be positive")
+    if args.mars_hold_seconds < 0 or args.mars_jump_threshold_m <= 0:
+        parser.error("MARS hold must be nonnegative and jump threshold positive")
 
     if args.no_gui:
         if not (args.cli_port and args.data_port and args.pi_ip) or args.heading_deg is None:
@@ -292,7 +302,10 @@ def send_radar(args, car, stop, publish=None):
                 from .mars_pose import MarsPoseWorker
             else:
                 from mars_pose import MarsPoseWorker
-            mars_context = MarsPoseWorker(args.mars_model, args.mars_smooth_window)
+            mars_context = MarsPoseWorker(
+                args.mars_model, args.mars_smooth_window,
+                args.mars_accumulation_frames, args.mars_hold_seconds,
+                args.mars_jump_threshold_m)
             print(f"Experimental MARS overlay enabled: {args.mars_model}", flush=True)
         except Exception as exc:
             print(f"MARS overlay disabled: {exc}", flush=True)
@@ -331,8 +344,13 @@ def send_radar(args, car, stop, publish=None):
                     track_ids = select_mars_track_ids(
                         tracks, indexes, args.mars_max_tracks,
                         args.mars_track_id)
+                    track_centers = {
+                        int(track["id"]): (track["x_m"], track["y_m"], track["z_m"])
+                        for track in tracks if int(track["id"]) in track_ids
+                    }
                     mars.submit(processed["association_frame_num"],
-                                previous_mars_points, indexes, track_ids)
+                                previous_mars_points, indexes, track_ids,
+                                track_centers)
                 else:
                     mars.submit(frame_num, (), (), ())
             previous_mars_points = points
