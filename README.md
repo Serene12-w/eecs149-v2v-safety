@@ -3,127 +3,209 @@
 **EECS 149 · Fall 2026 · Group 14**  
 Ke Geng · Xinyue Zhang · Katrina Zhu
 
-> A cooperative V2V system that shares pedestrian motion data to help a mobile
-> robot respond to collision risks beyond its own line of sight.
+A van parked beside a crosswalk can hide a pedestrian from an approaching
+vehicle until they step into its lane. A radar mounted on a traffic signal
+pole may already have a clear view of that same pedestrian. **Collaborative
+perception** lets the vehicle use that second viewpoint to respond while
+the pedestrian is still out of sight.
+
+Our lab setup recreates this blind spot with a movable barrier. A fixed
+mmWave radar station (Vehicle A) tracks pedestrians and shares their
+positions and velocities over Wi-Fi. In physical trials, a Kobuki robot
+(Vehicle B) used those tracks to slow down or stop at the crossing and
+reported its speed and controller state back to A.
+
+A future version could put the radar on a moving Vehicle A. Sharing tracks
+between two moving vehicles would require accounting for A's own motion
+when converting radar measurements into the shared coordinate frame.
+
+[Hardware](#hardware) · [Dashboard](#dashboard) · [ROS 2 topics](#ros-2-topics) · [Reproduce the demo](#reproduce-the-demo) · [Simulation](#simulation) · [Tests](#tests)
 
 ![Concept illustration of a vehicle blind spot and wireless sharing between two vehicles](docs/images/v2v-blind-spot-concept.png)
 
-> **Status:** Pedestrian tracking is working with the TI IWR6843ISK radar. The
-> tracker outputs track IDs, position and velocity estimates, and timestamps.
-> The full pipeline from live radar input to physical braking on Robot B has
-> not yet been validated end to end. A standalone Python simulation is available.
-
-## Contents
-
-- [Overview](#overview)
-- [System architecture](#system-architecture)
-- [Proposed hardware](#proposed-hardware)
-- [Demo scenario](#demo-scenario)
-- [Run the software prototype](#run-the-software-prototype)
-- [Real hardware](#real-hardware)
-- [Risks and validation](#risks-and-validation)
-- [Schedule](#schedule)
-- [Team](#team)
-
-## Overview
-
-When an obstacle blocks a robot's view of a pedestrian, a second sensing
-platform can share the missing information. Vehicle A uses mmWave radar to
-detect and track the pedestrian. Robot B receives the track, aligns it with its
-own coordinate frame, predicts motion, and selects a safe speed.
-
-The image above is a **concept illustration** of the visibility problem and
-wireless sharing. It is not a photograph of the completed hardware demo.
-
-## System architecture
-
-| Stage | Function |
-| --- | --- |
-| **Sense** | Radar A captures timestamped point clouds or target observations. |
-| **Estimate** | Track pedestrians and estimate track ID, position, and velocity. Pose estimation and human activity recognition (HAR) may provide activity cues such as standing or walking. |
-| **Share** | Vehicle A sends UDP JSON over Wi-Fi; Vehicle B bridges it to ROS 2. |
-| **Predict** | The simulation supports trajectory prediction; the real robot currently retains the original region/activity decision rules. |
-| **Respond** | An FSM selects `NORMAL`, `SLOW`, or `STOP` and publishes to `/commands/velocity` (configurable). Wheel odometry provides world x/y/yaw and velocity feedback. |
-
-## Proposed hardware
+## Hardware
 
 | Component | Role |
 | --- | --- |
-| TI IWR6843ISK mmWave radar | Stationary sensing at Vehicle A; UART/USB connection to a laptop or PC |
-| Raspberry Pi 4 | Runs ROS 2 nodes on Robot B for coordinate transforms, prediction, risk assessment, and control |
-| Kobuki mobile base | Executes velocity commands and provides wheel odometry |
-| Wi-Fi LAN | Connects Vehicle A and Robot B |
+| [TI IWR6843ISK](https://www.ti.com/tool/IWR6843ISK) mmWave radar | Runs TI's 3D People Tracking firmware and streams point clouds and tracked targets over USB/UART |
+| Windows computer (Vehicle A) | Configures the radar, filters tracks, transforms coordinates, and runs the PySide6 dashboard |
+| Raspberry Pi (Vehicle B) | Runs the ROS 2 bridge, speed controller, and status relay |
+| Kobuki mobile base | Executes velocity commands and reports wheel odometry |
+| Shared Wi-Fi network | Carries pedestrian tracks to B and robot telemetry back to A |
 
-Alternatives under consideration: IWR6843ISK-ODS or IWRL6432FSPEVM radar, and a
-Pololu 3pi+ mobile base.
+## System architecture
 
-## Demo scenario
+```text
+A · Radar → Track filter ── UDP 5005 ──► ROS 2 bridge → Controller → Kobuki · B
+A · Dashboard ◄──────────── UDP 5006 ─── Status relay ← Controller ← Odometry · B
+```
 
-1. Place a cardboard occluder between a pedestrian and Robot B.
-2. Radar A tracks the pedestrian despite Robot B's blocked view.
-3. Vehicle A shares the pedestrian's motion state with Robot B.
-4. Robot B changes between `NORMAL`, `SLOW`, and `STOP` as predicted risk changes.
+[Vehicle A](vehicle_a/README.md) checks each target against its associated
+radar points and sends a JSON snapshot of tracks in the robot's starting
+frame. Point clouds stay on A. The optional MARS pose overlay runs locally
+and has no effect on driving decisions.
 
-The planned demo uses a physical mobile base. The current Python prototype is
-simulation-only.
+[Vehicle B](vehicle_b/README.md) makes the speed decision on the Pi.
+The status relay sends the controller's decision and odometry back to A
+at 10 Hz so the dashboard can show commanded and measured speed together.
+See the [UDP protocol](docs/real_hardware_protocol.md) for fields and units.
 
-## Run the software prototype
+### Dashboard
 
-The Python prototype has its own setup and command guide:
+<a href="docs/images/crosswalk-monitor.png"><img src="docs/images/crosswalk-monitor.png" width="720" alt="Crosswalk monitor showing two radar tracks on the site map, Vehicle B in NORMAL at 0.26 m/s, and the 3D point cloud"></a>
 
-➡️ **[Software prototype: installation, scenarios, and networking demo](eecs149-v2v/README.md)**
+The blue line on the map shows where B would travel over five seconds at
+its current heading and commanded speed. The right panel shows B's reported
+state and measured speed above the live radar point cloud.
 
-The prototype exercises message transport, coordinate transforms, motion
-prediction, collision-risk evaluation, and the `NORMAL` / `SLOW` / `STOP`
-controller using simulated tracks. It does not currently connect to TI radar,
-ROS 2, or a physical robot.
+### ROS 2 topics
 
-## Real hardware
+All four topics run on Vehicle B. The two network-facing nodes handle UDP,
+so the radar computer can run without ROS 2.
 
-- [`vehicle_a/`](vehicle_a/README.md): fixed radar station, filtering, world-frame
-  tracks via UDP 5005, and Vehicle B status monitoring via UDP 5006.
-- [`vehicle_b/`](vehicle_b/README.md): UDP/ROS bridge, world-pose feedback,
-  original region/activity speed rules, explicit state labels and matching status return.
-- [`docs/real_hardware_protocol.md`](docs/real_hardware_protocol.md): message
-  fields, units, state transitions, reset and staleness semantics.
-- [`docs/real_hardware_review.md`](docs/real_hardware_review.md): bugs found and
-  verification limits. These changes have offline tests; physical response
-  and stopping thresholds still need measurement.
+| Default topic | Message type | Publisher → subscriber | Payload |
+| --- | --- | --- | --- |
+| `/pedestrian/tracks` | `std_msgs/msg/String` | `radar_udp_bridge` → `kobuki_crosswalk_controller` | Latest accepted JSON snapshot with track IDs, positions, velocities, and motion labels |
+| `/odom` | `nav_msgs/msg/Odometry` | Kobuki driver → `kobuki_crosswalk_controller` | Pose and measured velocity |
+| `/commands/velocity` | `geometry_msgs/msg/Twist` | `kobuki_crosswalk_controller` → Kobuki driver | Forward speed in `linear.x` at 20 Hz |
+| `/vehicle_b/status` | `std_msgs/msg/String` | `kobuki_crosswalk_controller` → `pi_status_sender` | JSON with state, reason, pose, and speeds at 20 Hz |
 
-The first odometry sample anchors B's world telemetry origin and initial heading.
-Stopping still uses raw odom x, preserving the original controller. Place B at
-its marked start and align/reset driver odom as before. Lateral position and
-yaw are estimated from odometry; automatic steering correction is not enabled.
+### Speed control
 
-## Risks and validation
+The [controller](vehicle_b/safety.py) checks for accepted tracks inside
+`1.50 < x < 2.40` m and `-0.75 < y < 0.75` m. With the default settings,
+it applies the first matching rule below.
 
-- **Radar and model compatibility:** Confirm radar inventory and test available
-  pose-model weights and preprocessing offline before connecting live input.
-- **Wireless timing:** Test two-device Wi-Fi / ROS 2 messaging, sequence order,
-  clock offsets, and end-to-end latency.
-- **Coordinate calibration:** Measure sensor and robot frames and compare
-  transformed tracks with ground truth.
-- **Stopping response:** Measure the Kobuki's reaction time and stopping
-  distance, then validate risk thresholds and recovery behavior.
+| Condition | State | Commanded speed |
+| --- | --- | --- |
+| No radar update yet, or the last update is over 0.5 s old | `STOP` | 0 m/s |
+| Raw odometry X reaches the 2.50 m goal | `STOP` | 0 m/s |
+| A pedestrian in the crossing starts moving or accelerates | `STOP` | 0 m/s |
+| Crossing occupied, more than 5 cm before the 1.50 m stop line | `SLOW` | Up to 0.15 m/s, decreasing on approach |
+| Crossing occupied, within 5 cm of the line or past it | `STOP` | 0 m/s |
+| Crossing clear | `NORMAL` | 0.30 m/s |
 
-Open dependencies include radar access, a pretrained pose checkpoint and its
-preprocessing settings, HAR classifier weights, and a Raspberry Pi / Kobuki
-checkout.
+## Reproduce the demo
 
-## Schedule
+Clone the repository on both machines and connect them to the same Wi-Fi
+network. Allow inbound UDP on port `5005` on B and `5006` on A.
 
-| Dates | Planned work |
-| --- | --- |
-| Nov 13–20 | Parallel work on radar and pose weights, Wi-Fi / ROS 2 messaging, and Kobuki motor control / odometry |
-| Nov 21–30 | Integrate Radar A and Robot B, calibrate frames, and run occlusion trials |
-| Dec 1–11 | Milestone 2 review (Dec 3); measure timing and stopping behavior and fix integration issues |
-| Dec 12–18 | Final demo (Dec 17) and report (Dec 18) |
+```bash
+git clone https://github.com/Serene12-w/eecs149-v2v-safety.git
+cd eecs149-v2v-safety
+```
 
-Course checkpoints: Milestone 1 — Nov 12 · Milestone 2 — Dec 3 · Expo — Dec 17 ·
-Final report — Dec 18.
+### 1. Set up the radar
 
-## Team
+Texas Instruments provides the **3D People Tracking** firmware and the base
+6 m configuration in [TI Radar Toolbox 4.30.00.06](https://www.ti.com/tool/download/RADAR-TOOLBOX/4.30.00.06).
+Our project adds point-based track filtering, coordinate transforms, V2V
+messaging, the dashboard, and the ROS 2 controller.
 
-- Ke Geng
-- Xinyue Zhang
-- Katrina Zhu
+In the extracted toolbox, open
+`source/ti/examples/Industrial_and_Personal_Electronics/People_Tracking/3D_People_Tracking/`.
+
+1. Follow `docs/3d_people_tracking_user_guide.html` to flash
+   `prebuilt_binaries/3D_people_track_6843_demo.bin` with TI UniFlash.
+   Return the board to functional mode and power-cycle it.
+2. Use the repository's [ISK_6m_default.cfg](vehicle_a/config/ISK_6m_default.cfg).
+   We adapted TI's `chirp_configs/ISK_6m_default.cfg` for a 1.5 m mounting
+   height instead of 2 m (`sensorPosition 1.5 0 15`). The sender loads this
+   file automatically at startup.
+
+### 2. Lay out the crossing
+
+<a href="docs/images/experimental-setup.png"><img src="docs/images/experimental-setup.png" width="560" alt="Top view of the crossing, movable barrier, pedestrian path, radar and Kobuki, with the world, radar and robot coordinate frames"></a>
+
+Mark B's start as `(0, 0)`, with +X forward and +Y to the left. Mark the
+stop line at X = 1.50 m and the crossing center at `(2.00, 0)` m. Place the
+radar at `(2.50, -0.80)` m or pass `--radar-x` and `--radar-y` to the sender.
+Measure its heading counterclockwise from +X. Move the barrier until it
+hides the approaching pedestrian from B while leaving A's view clear.
+
+The world frame (W) stays fixed at B's starting pose. The robot frame (B)
+moves with the Kobuki. In the radar frame (R), +Y points forward and +X
+points right. Vehicle A converts tracks from R to W before transmission.
+
+### 3. Start Vehicle B
+
+The Pi needs ROS 2 with `rclpy`, `std_msgs`, `nav_msgs`, `geometry_msgs`,
+and a working Kobuki driver. Start the driver with B at the marked start.
+Align or reset the driver's odometry. The dashboard uses the first valid
+pose as its origin, but the stop line and goal use raw `/odom` X.
+
+Open three terminals in the repository root. Source ROS 2 and the Kobuki
+workspace in each. Run one command per terminal, replacing `172.20.10.4`
+with **Vehicle A's IP address**.
+
+```bash
+python3 -m vehicle_b.pi_ros_bridge --udp-port 5005
+python3 -m vehicle_b.kobuki_controller
+python3 -m vehicle_b.pi_status_sender --ros-args -p target_ip:=172.20.10.4
+```
+
+If the driver uses `/cmd_vel`, append `--ros-args -p cmd_topic:=/cmd_vel`
+to the controller command. See [Vehicle B setup](vehicle_b/README.md#start).
+
+### 4. Start Vehicle A
+
+Connect the radar to the Windows computer and close TI Visualizer to release
+the serial ports. In PowerShell, run
+
+```powershell
+python -m pip install pyserial PySide6 numpy
+python -m serial.tools.list_ports
+python vehicle_a/ti_radar_sender.py
+```
+
+In **Settings**, enter the CLI port (115200 baud), data port (921600 baud),
+measured heading, and **Vehicle B's IP address**. Save the settings.
+The default B address `0.0.0.0` disables sending.
+See [Vehicle A setup](vehicle_a/README.md#start) for Linux, terminal-only
+operation, and optional TensorFlow installation for MARS.
+
+### 5. Verify the data flow
+
+Before streaming, check that the dashboard shows radar tracks and B reports
+`STOP` with reason `RADAR_STALE`. To monitor both topics during the demo,
+run these commands in separate ROS 2 terminals on the Pi.
+
+```bash
+ros2 topic echo /vehicle_b/status
+ros2 topic echo /pedestrian/tracks
+```
+
+Select **Send to B** when the test area is ready. **The robot can move
+immediately if the crossing is clear.** Check the displayed state and speed
+against the [control rules](#speed-control) as a pedestrian enters and leaves
+the crossing. **Pause UDP** interrupts the track stream. After 0.5 s without
+an update, B should report `RADAR_STALE` and command zero speed. Re-enable
+sending after a radar reconnect or a settings change.
+
+## Simulation
+
+The [standalone simulation](eecs149-v2v/README.md) runs without hardware.
+It uses localhost UDP and predicts trajectories to evaluate collision risk.
+The physical robot uses the crossing and motion rules above.
+
+From the repository root with Python 3.11 or newer, run
+
+```bash
+cd eecs149-v2v
+python -m pip install -r requirements.txt
+python -m v2v demo --scenario crossing --headless
+```
+
+Omit `--headless` for a visual replay. Try `safe` or `standing` for other scenarios.
+
+## Tests
+
+Run the offline tests from the repository root. The Vehicle B tests use a
+simulated ROS 2 interface. The simulation tests require the dependencies above.
+
+```bash
+python -m unittest discover -s vehicle_a/tests
+python -m unittest discover -s vehicle_b/tests
+cd eecs149-v2v
+python -m pytest -q
+```
