@@ -1,35 +1,34 @@
-# Collaborative Vehicular Perception
+# Collaborative Vehicular Perception: Radar-Based Infrastructure-to-Vehicle Pedestrian Awareness
 
 **EECS 149 · Fall 2026 · Group 14**  
-Ke Geng · Xinyue Zhang · Katrina Zhu
+Xinyue Zhang · Ke Geng · Katrina Zhu
 
-A van parked beside a crosswalk can hide a pedestrian from an approaching
-vehicle until they step into its lane. A radar mounted on a traffic signal
-pole may already have a clear view of that same pedestrian. **Collaborative
-perception** lets the vehicle use that second viewpoint to respond while
-the pedestrian is still out of sight.
+A parked van can hide a pedestrian from an approaching vehicle. Our
+**infrastructure-to-vehicle (I2V)** prototype gives the vehicle a second
+view of the crossing through a fixed roadside mmWave radar.
 
-Our lab setup recreates this blind spot with a movable barrier. A fixed
-mmWave radar station (Vehicle A) tracks pedestrians and shares their
-positions and velocities over Wi-Fi. In physical trials, a Kobuki robot
-(Vehicle B) used those tracks to slow down or stop at the crossing and
-reported its speed and controller state back to A.
+The roadside station (Station A, `vehicle_a/`) checks TI radar tracks
+against the point cloud and uses short-term prediction to bridge brief
+gaps in detection. It sends pedestrian positions, velocities, and motion
+labels over Wi-Fi to a Kobuki robot (Vehicle B). A ROS 2 controller on
+the robot uses these tracks and wheel odometry to set its speed at 20 Hz.
+The robot reports its pose, speed, and control state back to Station A.
 
-A future version could put the radar on a moving Vehicle A. Sharing tracks
-between two moving vehicles would require accounting for A's own motion
-when converting radar measurements into the shared coordinate frame.
+In one indoor trial, the robot slowed when a pedestrian entered the
+crossing. When the pedestrian accelerated, the controller commanded
+zero speed. Station A received the first `SLOW` and `STOP` reports 165 ms
+and 374 ms after entry, respectively. These intervals include processing,
+sampling, and Wi-Fi feedback. Neither measures time to a complete stop.
 
 [Hardware](#hardware) · [Dashboard](#dashboard) · [ROS 2 topics](#ros-2-topics) · [Reproduce the demo](#reproduce-the-demo) · [Simulation](#simulation) · [Tests](#tests)
-
-![Concept illustration of a vehicle blind spot and wireless sharing between two vehicles](docs/images/v2v-blind-spot-concept.png)
 
 ## Hardware
 
 | Component | Role |
 | --- | --- |
 | [TI IWR6843ISK](https://www.ti.com/tool/IWR6843ISK) mmWave radar | Runs TI's 3D People Tracking firmware and streams point clouds and tracked targets over USB/UART |
-| Windows computer (Vehicle A) | Configures the radar, filters tracks, transforms coordinates, and runs the PySide6 dashboard |
-| Raspberry Pi (Vehicle B) | Runs the ROS 2 bridge, speed controller, and status relay |
+| Windows computer (Station A) | Configures the radar, filters tracks, transforms coordinates, and runs the PySide6 dashboard |
+| Raspberry Pi 4 (Vehicle B) | Runs the ROS 2 bridge, speed controller, and status relay |
 | Kobuki mobile base | Executes velocity commands and reports wheel odometry |
 | Shared Wi-Fi network | Carries pedestrian tracks to B and robot telemetry back to A |
 
@@ -40,7 +39,7 @@ A · Radar → Track filter ── UDP 5005 ──► ROS 2 bridge → Controlle
 A · Dashboard ◄──────────── UDP 5006 ─── Status relay ← Controller ← Odometry · B
 ```
 
-[Vehicle A](vehicle_a/README.md) checks each target against its associated
+[Station A](vehicle_a/README.md) checks each target against its associated
 radar points and sends a JSON snapshot of tracks in the robot's starting
 frame. Point clouds stay on A. The optional MARS pose overlay runs locally
 and has no effect on driving decisions.
@@ -99,7 +98,7 @@ cd eecs149-v2v-safety
 
 Texas Instruments provides the **3D People Tracking** firmware and the base
 6 m configuration in [TI Radar Toolbox 4.30.00.06](https://www.ti.com/tool/download/RADAR-TOOLBOX/4.30.00.06).
-Our project adds point-based track filtering, coordinate transforms, V2V
+Our project adds point-based track filtering, coordinate transforms, I2V
 messaging, the dashboard, and the ROS 2 controller.
 
 In the extracted toolbox, open
@@ -125,7 +124,7 @@ hides the approaching pedestrian from B while leaving A's view clear.
 
 The world frame (W) stays fixed at B's starting pose. The robot frame (B)
 moves with the Kobuki. In the radar frame (R), +Y points forward and +X
-points right. Vehicle A converts tracks from R to W before transmission.
+points right. Station A converts tracks from R to W before transmission.
 
 ### 3. Start Vehicle B
 
@@ -136,7 +135,7 @@ pose as its origin, but the stop line and goal use raw `/odom` X.
 
 Open three terminals in the repository root. Source ROS 2 and the Kobuki
 workspace in each. Run one command per terminal, replacing `172.20.10.4`
-with **Vehicle A's IP address**.
+with **Station A's IP address**.
 
 ```bash
 python3 -m vehicle_b.pi_ros_bridge --udp-port 5005
@@ -147,7 +146,7 @@ python3 -m vehicle_b.pi_status_sender --ros-args -p target_ip:=172.20.10.4
 If the driver uses `/cmd_vel`, append `--ros-args -p cmd_topic:=/cmd_vel`
 to the controller command. See [Vehicle B setup](vehicle_b/README.md#start).
 
-### 4. Start Vehicle A
+### 4. Start Station A
 
 Connect the radar to the Windows computer and close TI Visualizer to release
 the serial ports. In PowerShell, run
@@ -161,7 +160,7 @@ python vehicle_a/ti_radar_sender.py
 In **Settings**, enter the CLI port (115200 baud), data port (921600 baud),
 measured heading, and **Vehicle B's IP address**. Save the settings.
 The default B address `0.0.0.0` disables sending.
-See [Vehicle A setup](vehicle_a/README.md#start) for Linux, terminal-only
+See [Station A setup](vehicle_a/README.md#start) for Linux, terminal-only
 operation, and optional TensorFlow installation for MARS.
 
 ### 5. Verify the data flow
@@ -178,7 +177,7 @@ ros2 topic echo /pedestrian/tracks
 Select **Send to B** when the test area is ready. **The robot can move
 immediately if the crossing is clear.** Check the displayed state and speed
 against the [control rules](#speed-control) as a pedestrian enters and leaves
-the crossing. **Pause UDP** interrupts the track stream. After 0.5 s without
+the crossing. **Pause UDP** interrupts the track stream. After more than 0.5 s without
 an update, B should report `RADAR_STALE` and command zero speed. Re-enable
 sending after a radar reconnect or a settings change.
 
